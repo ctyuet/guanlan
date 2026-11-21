@@ -1,0 +1,217 @@
+package guanlan
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/test/bufconn"
+
+	guanlanpb "github.com/ctyuet/guanlan/api/proto"
+	"github.com/ctyuet/guanlan/internal/worker"
+)
+
+var discardLogger = slog.New(slog.DiscardHandler)
+
+// testWorker 在内存连接上运行一个 Worker。stop 之后再 start，会在一条新的内存连接上启动
+// 一个全新的 Worker，用来模拟 Worker 重启。
+type testWorker struct {
+	mu  sync.Mutex
+	lis *bufconn.Listener
+	srv *worker.Server
+	gs  *grpc.Server
+}
+
+func startTestWorker(t *testing.T) *testWorker {
+	t.Helper()
+	w := &testWorker{}
+	w.start()
+	t.Cleanup(w.stop)
+	return w
+}
+
+func (w *testWorker) start() {
+	lis := bufconn.Listen(1 << 20)
+	srv := worker.NewServer(worker.Config{Logger: discardLogger})
+	gs := grpc.NewServer(worker.ServerOptions()...)
+	guanlanpb.RegisterGuanlanServer(gs, srv)
+	go gs.Serve(lis)
+
+	w.mu.Lock()
+	w.lis, w.srv, w.gs = lis, srv, gs
+	w.mu.Unlock()
+}
+
+func (w *testWorker) stop() {
+	w.mu.Lock()
+	srv, gs := w.srv, w.gs
+	w.mu.Unlock()
+	srv.Close()
+	gs.Stop() // 同时关闭监听，之后的拨号会失败
+}
+
+func (w *testWorker) server() *worker.Server {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.srv
+}
+
+func (w *testWorker) dial(ctx context.Context, _ string) (net.Conn, error) {
+	w.mu.Lock()
+	lis := w.lis
+	w.mu.Unlock()
+	return lis.DialContext(ctx)
+}
+
+// hasSession 报告 Worker 上是否有这个实例的连接。
+func (w *testWorker) hasSession(app, instanceID string) bool {
+	return slices.ContainsFunc(w.server().Sessions(), func(s worker.SessionInfo) bool {
+		return s.App == app && s.InstanceID == instanceID
+	})
+}
+
+func newTestClient(t *testing.T, w *testWorker, extra ...Option) *Client {
+	t.Helper()
+	opts := []Option{
+		WithApp("demo"),
+		WithWorkers("passthrough:///bufnet"),
+		WithLogger(discardLogger),
+		withDialOptions(grpc.WithContextDialer(w.dial)),
+		withBackoff(backoffConfig{base: 10 * time.Millisecond, max: 100 * time.Millisecond, stableAfter: time.Second}),
+	}
+	c, err := NewClient(append(opts, extra...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after 3s waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestNewClientValidation(t *testing.T) {
+	if _, err := NewClient(WithWorkers("127.0.0.1:7700")); err == nil {
+		t.Error("NewClient without app succeeded")
+	}
+	if _, err := NewClient(WithApp("demo")); err == nil {
+		t.Error("NewClient without workers succeeded")
+	}
+	if _, err := NewClient(WithApp("demo"), WithWorkers("")); err == nil {
+		t.Error("NewClient with only an empty worker address succeeded")
+	}
+}
+
+func TestClientConnectsWithHello(t *testing.T) {
+	w := startTestWorker(t)
+	c := newTestClient(t, w)
+	waitFor(t, "worker to see the client's Hello", func() bool { return w.hasSession("demo", c.InstanceID()) })
+}
+
+func TestClientReceivesBroadcast(t *testing.T) {
+	w := startTestWorker(t)
+	got := make(chan *ServerMessage, 1)
+	c := newTestClient(t, w, withServerMessageHook(func(_ string, msg *ServerMessage) { got <- msg }))
+	waitFor(t, "client to connect", func() bool { return w.hasSession("demo", c.InstanceID()) })
+
+	msg := &guanlanpb.ServerMessage{Body: &guanlanpb.ServerMessage_Hot{Hot: &guanlanpb.HotKeyBatch{
+		Keys: []*guanlanpb.HotKey{{Key: "item:42", TtlMs: 60000, ValueTtlMs: 10000}},
+	}}}
+	if n := w.server().Broadcast("demo", msg); n != 1 {
+		t.Fatalf("Broadcast reached %d sessions, want 1", n)
+	}
+	select {
+	case m := <-got:
+		if k := m.GetHot().GetKeys(); len(k) != 1 || k[0].GetKey() != "item:42" {
+			t.Fatalf("got %v", m)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("broadcast not received")
+	}
+}
+
+func TestClientReconnectsAfterWorkerRestart(t *testing.T) {
+	w := startTestWorker(t)
+	c := newTestClient(t, w)
+	waitFor(t, "first connection", func() bool { return w.hasSession("demo", c.InstanceID()) })
+
+	w.stop()
+	w.start()
+	waitFor(t, "client to reconnect to the restarted worker", func() bool { return w.hasSession("demo", c.InstanceID()) })
+}
+
+func TestClientClose(t *testing.T) {
+	w := startTestWorker(t)
+	c := newTestClient(t, w)
+	waitFor(t, "client to connect", func() bool { return w.hasSession("demo", c.InstanceID()) })
+
+	done := make(chan struct{})
+	go func() {
+		c.Close()
+		c.Close() // 重复调用是安全的
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	waitFor(t, "worker to drop the session", func() bool { return !w.hasSession("demo", c.InstanceID()) })
+}
+
+func TestClientCloseWhileWorkerDown(t *testing.T) {
+	w := startTestWorker(t)
+	w.stop() // Worker 一直不可用：连接卡在等待就绪，Close 也必须能返回
+	c := newTestClient(t, w)
+
+	done := make(chan struct{})
+	go func() { c.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not return while the worker was down")
+	}
+}
+
+func TestSendDropsWhenDisconnectedOrFull(t *testing.T) {
+	wc := &workerConn{sendq: make(chan *guanlanpb.ClientMessage, 2)}
+	msg := func(key string) *guanlanpb.ClientMessage {
+		return &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Invalidate{Invalidate: &guanlanpb.Invalidate{Key: key}}}
+	}
+
+	if wc.send(msg("a")) {
+		t.Fatal("send succeeded while disconnected")
+	}
+	if got := wc.dropped.Load(); got != 1 {
+		t.Fatalf("dropped = %d, want 1", got)
+	}
+
+	wc.connected.Store(true)
+	for _, k := range []string{"b", "c", "d"} {
+		if !wc.send(msg(k)) {
+			t.Fatalf("send(%s) failed while connected", k)
+		}
+	}
+	// 队列长度为 2：放入 d 时丢弃了最旧的 b。
+	if got := wc.dropped.Load(); got != 2 {
+		t.Fatalf("dropped = %d, want 2", got)
+	}
+	for _, want := range []string{"c", "d"} {
+		if got := (<-wc.sendq).GetInvalidate().GetKey(); got != want {
+			t.Fatalf("queued %q, want %q", got, want)
+		}
+	}
+}

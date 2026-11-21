@@ -1,0 +1,244 @@
+package guanlan
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
+
+	guanlanpb "github.com/ctyuet/guanlan/api/proto"
+)
+
+// sendQueueSize 是每个 Worker 的上报发送队列长度（单位：批）。
+const sendQueueSize = 64
+
+// workerConn 管理到单个 Worker 的连接：一个长期存在的 grpc.ClientConn，
+// 加上一条 Channel 流。流断开后按指数退避重开，重开后重新发送 Hello。
+type workerConn struct {
+	addr      string
+	hello     *guanlanpb.Hello
+	cc        *grpc.ClientConn
+	client    guanlanpb.GuanlanClient
+	backoff   backoffConfig
+	logger    *slog.Logger
+	onMessage func(addr string, msg *ServerMessage)
+
+	sendq     chan *guanlanpb.ClientMessage
+	connected atomic.Bool
+	dropped   atomic.Uint64 // 因断开或队列满而丢弃的消息数
+
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func newWorkerConn(parent context.Context, addr string, hello *guanlanpb.Hello, o options,
+	logger *slog.Logger, onMessage func(string, *ServerMessage)) (*workerConn, error) {
+	cc, err := grpc.NewClient(addr, dialOptions(o)...)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(parent)
+	wc := &workerConn{
+		addr:      addr,
+		hello:     hello,
+		cc:        cc,
+		client:    guanlanpb.NewGuanlanClient(cc),
+		backoff:   o.backoff,
+		logger:    logger.With("worker", addr),
+		onMessage: onMessage,
+		sendq:     make(chan *guanlanpb.ClientMessage, sendQueueSize),
+		cancel:    cancel,
+		done:      make(chan struct{}),
+	}
+	go wc.run(ctx)
+	return wc, nil
+}
+
+func dialOptions(o options) []grpc.DialOption {
+	opts := []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// 每 10 秒 ping 一次，3 秒内没有响应就判定连接已死。
+		// Worker 的 EnforcementPolicy 允许最短 5 秒一次，两边必须配套。
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                10 * time.Second,
+			Timeout:             3 * time.Second,
+			PermitWithoutStream: true,
+		}),
+		// gRPC 自己的建连退避默认最长 120 秒；Worker 重启后要尽快连回来，上限和流的重连退避保持一致。
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  o.backoff.base,
+				Multiplier: 1.6,
+				Jitter:     0.2,
+				MaxDelay:   o.backoff.max,
+			},
+			MinConnectTimeout: 5 * time.Second,
+		}),
+	}
+	return append(opts, o.dialOpts...)
+}
+
+// close 停止重连并关闭连接，等待后台协程退出。
+func (wc *workerConn) close() {
+	wc.cancel()
+	<-wc.done
+}
+
+// send 把消息交给发送协程，不会阻塞，返回是否放入了队列。
+//
+// 与 Worker 断开期间直接丢弃；队列满时丢弃最旧的一条，保证调用方永远不会被阻塞。
+// 热度是统计值，少量丢失可以接受。
+func (wc *workerConn) send(msg *guanlanpb.ClientMessage) bool {
+	if !wc.connected.Load() {
+		wc.dropped.Add(1)
+		return false
+	}
+	for {
+		select {
+		case wc.sendq <- msg:
+			return true
+		default:
+		}
+		select {
+		case <-wc.sendq:
+			wc.dropped.Add(1)
+		default:
+		}
+	}
+}
+
+// run 维持到 Worker 的流，断开后按指数退避重开，直到 ctx 结束。
+func (wc *workerConn) run(ctx context.Context) {
+	defer close(wc.done)
+	defer wc.cc.Close()
+
+	delay := wc.backoff.base
+	for {
+		connectedFor, err := wc.serve(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if connectedFor >= wc.backoff.stableAfter {
+			delay = wc.backoff.base // 上一条流已经稳定运行过，重新从最短的等待开始
+		}
+		wait := jitter(delay)
+		wc.logger.Warn("worker stream ended, reconnecting", "err", err, "retry_in", wait.Round(time.Millisecond))
+
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		delay = min(delay*2, wc.backoff.max)
+	}
+}
+
+// serve 打开一条流并发送 Hello，然后收发消息直到流结束。返回流建立之后持续的时间和结束原因。
+func (wc *workerConn) serve(ctx context.Context) (time.Duration, error) {
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// WaitForReady：Worker 不可用时在这里等待连接就绪（由 gRPC 按上面的退避参数重连），而不是立即失败。
+	stream, err := wc.client.Channel(sctx, grpc.WaitForReady(true))
+	if err != nil {
+		return 0, err
+	}
+	hello := &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Hello{Hello: wc.hello}}
+	if err := stream.Send(hello); err != nil {
+		return 0, recvCause(stream, err)
+	}
+
+	connectedAt := time.Now()
+	wc.connected.Store(true)
+	wc.logger.Info("connected to worker")
+	defer func() {
+		wc.connected.Store(false)
+		wc.drainQueue()
+	}()
+
+	sendErr := make(chan error, 1)
+	recvErr := make(chan error, 1)
+	go func() { sendErr <- wc.sendLoop(sctx, stream) }()
+	go func() { recvErr <- wc.recvLoop(stream) }()
+
+	// 取消 sctx 会中止这条流，阻塞中的 Send 和 Recv 都会返回，所以可以等两个协程都退出。
+	select {
+	case err = <-recvErr:
+		cancel()
+		<-sendErr
+	case err = <-sendErr:
+		if errors.Is(err, io.EOF) {
+			err = <-recvErr // 流已结束，Recv 会立即返回真正的原因
+		}
+		cancel()
+		<-recvErr
+	}
+	return time.Since(connectedAt), err
+}
+
+// sendLoop 是这条流上唯一调用 Send 的协程（gRPC 不允许并发 Send）。
+func (wc *workerConn) sendLoop(ctx context.Context, stream guanlanpb.Guanlan_ChannelClient) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case msg := <-wc.sendq:
+			if err := stream.Send(msg); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (wc *workerConn) recvLoop(stream guanlanpb.Guanlan_ChannelClient) error {
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		wc.onMessage(wc.addr, msg)
+	}
+}
+
+// drainQueue 丢弃断开时还没发出的消息：断开期间的计数不再上报。
+// 与 send 之间存在竞态，个别消息可能留到下一条流再发，对统计没有影响。
+func (wc *workerConn) drainQueue() {
+	for {
+		select {
+		case <-wc.sendq:
+			wc.dropped.Add(1)
+		default:
+			return
+		}
+	}
+}
+
+// recvCause 在 Send 返回 io.EOF 时，从 Recv 取出流结束的真正原因。
+func recvCause(stream guanlanpb.Guanlan_ChannelClient, sendErr error) error {
+	if !errors.Is(sendErr, io.EOF) {
+		return sendErr
+	}
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	return sendErr
+}
+
+// jitter 在 [d/2, d) 之间随机取值，避免大量实例同时重连。
+func jitter(d time.Duration) time.Duration {
+	half := d / 2
+	if half <= 0 {
+		return d
+	}
+	return half + rand.N(half)
+}
