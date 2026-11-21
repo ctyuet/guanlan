@@ -1,0 +1,2 @@
+# 仓库里的文本文件统一使用 LF 换行，不受个人 core.autocrlf 设置的影响。
+* text=auto eol=lf

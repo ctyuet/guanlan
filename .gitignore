@@ -1,0 +1,14 @@
+.idea/
+
+# 编译产物（make tools 安装的插件在 bin/）
+/bin/
+*.exe
+*.test
+
+# 测试与性能分析输出
+coverage.out
+*.prof
+
+# 本地配置与日志
+.env
+*.log
