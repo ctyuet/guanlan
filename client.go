@@ -34,6 +34,7 @@ type Client struct {
 	discovery  registry.Discovery
 
 	counter      *counter
+	hot          *hotSet
 	ring         atomic.Pointer[hashring.Ring]
 	oversizeKeys atomic.Uint64 // 超过 MaxKeyLen、没有上报的 key 数
 	droppedKeys  atomic.Uint64 // 没有可用 Worker 或与归属 Worker 断开而丢弃的 key 数
@@ -71,6 +72,7 @@ func NewClient(opts ...Option) (*Client, error) {
 		logger:       o.logger.With("component", "guanlan", "app", o.app, "instance", instanceID),
 		discovery:    discovery,
 		counter:      newCounter(),
+		hot:          newHotSet(),
 		cancel:       cancel,
 		done:         make(chan struct{}),
 		reportCancel: reportCancel,
@@ -99,6 +101,12 @@ func (c *Client) Report(key string) {
 		return
 	}
 	c.counter.add(key)
+}
+
+// IsHot 报告 key 当前是否是热 key：收到过 Worker 的判热推送，而且热 key 状态还没到期。
+// 它只查本地内存，可以放在热路径上。IsHot 不会记录访问；需要统计热度时，另外调用 Report。
+func (c *Client) IsHot(key string) bool {
+	return c.hot.contains(key, time.Now())
 }
 
 // Close 发出最后一批计数，优雅关闭所有连接，并等待后台协程退出。可以重复调用。
@@ -207,14 +215,24 @@ func (c *Client) hello() *guanlanpb.Hello {
 	return &guanlanpb.Hello{App: c.opts.app, InstanceId: c.instanceID}
 }
 
-// handleServerMessage 处理 Worker 的推送。
-// TODO: 根据 HotKeyBatch 和 Evict 维护热 key 集合。
+// handleServerMessage 处理 Worker 的推送。判热、续期和新连接的全量下发都是 HotKeyBatch，
+// 一律按收到的 ttl 记入热 key 集合，重复推送就是续期。
 func (c *Client) handleServerMessage(addr string, msg *ServerMessage) {
+	switch body := msg.GetBody().(type) {
+	case *guanlanpb.ServerMessage_Hot:
+		now := time.Now()
+		for _, k := range body.Hot.GetKeys() {
+			c.hot.put(k.GetKey(), msDuration(k.GetTtlMs()), msDuration(k.GetValueTtlMs()), now)
+		}
+	case *guanlanpb.ServerMessage_Evict:
+		// TODO: 删除本地缓存里的值。
+	}
 	if c.opts.onServer != nil {
 		c.opts.onServer(addr, msg)
 	}
-	c.logger.Debug("message from worker", "worker", addr, "msg", msg)
 }
+
+func msDuration(ms uint32) time.Duration { return time.Duration(ms) * time.Millisecond }
 
 func newInstanceID() string {
 	host, err := os.Hostname()
