@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -16,6 +17,11 @@ import (
 
 	guanlanpb "github.com/ctyuet/guanlan/api/proto"
 )
+
+// TestMain 在所有测试结束后检查有没有遗留的协程。
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 // startServer 在内存连接上启动一个 Worker，返回 Server 和一个连到它的 gRPC 客户端。
 func startServer(t *testing.T, cfg Config) (*Server, guanlanpb.GuanlanClient) {
@@ -41,9 +47,13 @@ func startServer(t *testing.T, cfg Config) (*Server, guanlanpb.GuanlanClient) {
 	return srv, guanlanpb.NewGuanlanClient(cc)
 }
 
+// streamTimeout 是测试里每条流的最长寿命。行为出错时，等待中的 Recv 会在超时后报错，
+// 测试失败而不是一直卡住。
+const streamTimeout = 5 * time.Second
+
 func openStream(t *testing.T, c guanlanpb.GuanlanClient) guanlanpb.Guanlan_ChannelClient {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), streamTimeout)
 	t.Cleanup(cancel)
 	stream, err := c.Channel(ctx)
 	if err != nil {
@@ -108,6 +118,15 @@ func TestHelloValidation(t *testing.T) {
 		_, err := stream.Recv()
 		wantCode(t, err, codes.InvalidArgument)
 	})
+
+	t.Run("duplicate Hello", func(t *testing.T) {
+		stream := connect(t, c, "demo", "i1")
+		if err := stream.Send(hello("demo", "i1")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := stream.Recv()
+		wantCode(t, err, codes.InvalidArgument)
+	})
 }
 
 type recordingHandler struct {
@@ -124,6 +143,8 @@ func (h *recordingHandler) OnReport(app string, counts []*guanlanpb.KeyCount) {
 		h.keys = append(h.keys, kc.GetKey())
 	}
 }
+
+func (h *recordingHandler) HotKeys(string) []*guanlanpb.HotKey { return nil }
 
 func (h *recordingHandler) len() int {
 	h.mu.Lock()

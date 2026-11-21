@@ -42,14 +42,33 @@ func ServerOptions() []grpc.ServerOption {
 	}
 }
 
-// Handler 处理 SDK 的上报。同一个 session 的上报按到达顺序串行调用，不同 session 之间并发调用。
+// Handler 处理 SDK 的上报，并提供当前的热 key 集合。
 type Handler interface {
+	// OnReport 处理一批上报。同一个 session 的上报按到达顺序串行调用，不同 session 之间并发调用。
 	OnReport(app string, counts []*guanlanpb.KeyCount)
+	// HotKeys 返回应用当前的热 key 及剩余有效期。新连接建立时全量下发给它，
+	// 新实例不用等到下一轮判热。
+	HotKeys(app string) []*guanlanpb.HotKey
 }
 
 type nopHandler struct{}
 
 func (nopHandler) OnReport(string, []*guanlanpb.KeyCount) {}
+func (nopHandler) HotKeys(string) []*guanlanpb.HotKey     { return nil }
+
+// maxHotKeysPerBatch 是单条 HotKeyBatch 最多包含的热 key 数。
+const maxHotKeysPerBatch = 1000
+
+// hotKeyBatches 把热 key 按 maxHotKeysPerBatch 拆成多条 HotKeyBatch 消息。
+func hotKeyBatches(keys []*guanlanpb.HotKey) []*guanlanpb.ServerMessage {
+	var out []*guanlanpb.ServerMessage
+	for len(keys) > 0 {
+		n := min(len(keys), maxHotKeysPerBatch)
+		out = append(out, &guanlanpb.ServerMessage{Body: &guanlanpb.ServerMessage_Hot{Hot: &guanlanpb.HotKeyBatch{Keys: keys[:n]}}})
+		keys = keys[n:]
+	}
+	return out
+}
 
 // Config 是 Server 的配置，零值字段使用默认值。
 type Config struct {
@@ -128,8 +147,17 @@ func (s *Server) Channel(stream guanlanpb.Guanlan_ChannelServer) error {
 	}
 	defer s.unregister(sess)
 
+	// 全量下发当前热 key。必须在登记之后取快照：登记之后才判热的 key 会通过广播发给这个连接，
+	// 登记之前已经是热 key 的都在快照里，两者之间没有缺口。广播和快照可能重复，重复推送没有副作用。
+	hot := s.cfg.Handler.HotKeys(sess.app)
+	for _, msg := range hotKeyBatches(hot) {
+		if !sess.enqueue(msg) {
+			break
+		}
+	}
+
 	log := s.logger.With("app", sess.app, "instance", sess.instanceID)
-	log.Info("sdk connected")
+	log.Info("sdk connected", "hot_keys_synced", len(hot))
 
 	go s.recvLoop(stream, sess)
 	err = sess.sendLoop(stream)

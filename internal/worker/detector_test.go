@@ -1,0 +1,288 @@
+package worker
+
+import (
+	"fmt"
+	"log/slog"
+	"math"
+	"sync"
+	"testing"
+	"time"
+
+	guanlanpb "github.com/ctyuet/guanlan/api/proto"
+	"github.com/ctyuet/guanlan/internal/registry"
+)
+
+var discardLogger = slog.New(slog.DiscardHandler)
+
+var testRules = []registry.Rule{
+	{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: 500, HotTTLMs: 60_000, ValueTTLMs: 10_000},
+	{App: "other", Prefix: "item:", WindowMs: 1000, Threshold: 500, HotTTLMs: 60_000, ValueTTLMs: 10_000},
+}
+
+// testDetector 是带假时钟、记录广播内容的 Detector。
+type testDetector struct {
+	*Detector
+	mu    sync.Mutex
+	clock time.Time
+	sent  []sentBatch
+}
+
+type sentBatch struct {
+	app  string
+	keys []*guanlanpb.HotKey
+}
+
+func newTestDetector() *testDetector {
+	td := &testDetector{Detector: NewDetector(testRules, discardLogger), clock: time.Unix(1_700_000_000, 0)}
+	td.now = func() time.Time { td.mu.Lock(); defer td.mu.Unlock(); return td.clock }
+	td.SetBroadcast(func(app string, msg *guanlanpb.ServerMessage) int {
+		td.mu.Lock()
+		defer td.mu.Unlock()
+		td.sent = append(td.sent, sentBatch{app, msg.GetHot().GetKeys()})
+		return 1
+	})
+	return td
+}
+
+func (td *testDetector) advance(d time.Duration) {
+	td.mu.Lock()
+	defer td.mu.Unlock()
+	td.clock = td.clock.Add(d)
+}
+
+// takeSent 返回并清空到目前为止广播过的热 key。
+func (td *testDetector) takeSent() []sentBatch {
+	td.mu.Lock()
+	defer td.mu.Unlock()
+	s := td.sent
+	td.sent = nil
+	return s
+}
+
+func report(app string, pairs ...any) (string, []*guanlanpb.KeyCount) {
+	var counts []*guanlanpb.KeyCount
+	for i := 0; i < len(pairs); i += 2 {
+		counts = append(counts, &guanlanpb.KeyCount{Key: pairs[i].(string), Count: uint32(pairs[i+1].(int))})
+	}
+	return app, counts
+}
+
+func TestDetectorDetectsAtThreshold(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 300))
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("pushed %v below the threshold", s)
+	}
+
+	td.advance(400 * time.Millisecond) // 仍在 1 秒窗口内，累计 550 >= 500
+	td.OnReport(report("demo", "item:1", 250))
+	s := td.takeSent()
+	if len(s) != 1 || s[0].app != "demo" || len(s[0].keys) != 1 {
+		t.Fatalf("sent = %v, want one batch with one key for demo", s)
+	}
+	k := s[0].keys[0]
+	if k.GetKey() != "item:1" || k.GetTtlMs() != 60_000 || k.GetValueTtlMs() != 10_000 {
+		t.Fatalf("pushed %v", k)
+	}
+	if st := td.Stats(); st.Detected != 1 || st.HotKeys != 1 {
+		t.Fatalf("Stats = %+v", st)
+	}
+}
+
+// TestDetectorExactThreshold 卡住阈值的边界：正好达到阈值就判热，差 1 次不判热。
+func TestDetectorExactThreshold(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 499))
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("pushed at 499 of 500: %v", s)
+	}
+	td.OnReport(report("demo", "item:1", 1))
+	if s := td.takeSent(); len(s) != 1 {
+		t.Fatalf("sent = %v, want a push at exactly the threshold", s)
+	}
+}
+
+// TestDetectorConcurrentReportsPushOnce 模拟多个 SDK 同时上报同一个 key：
+// 计数一次不丢，判热只推送一次。
+func TestDetectorConcurrentReportsPushOnce(t *testing.T) {
+	td := newTestDetector()
+	const sessions, perSession = 8, 100
+	var wg sync.WaitGroup
+	for range sessions {
+		wg.Go(func() {
+			for range perSession {
+				td.OnReport(report("demo", "item:1", 1))
+			}
+		})
+	}
+	wg.Wait()
+
+	if s := td.takeSent(); len(s) != 1 {
+		t.Fatalf("pushed %d times, want exactly once", len(s))
+	}
+	s := td.shard("item:1")
+	s.mu.Lock()
+	sum := s.windows[appKey{"demo", "item:1"}].Sum(td.now())
+	s.mu.Unlock()
+	if sum != sessions*perSession {
+		t.Fatalf("window sum = %d, want %d", sum, sessions*perSession)
+	}
+}
+
+func TestDetectorIgnoresKeysWithoutRule(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "user:1", 100_000))
+	td.OnReport(report("nobody", "item:1", 100_000))
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("pushed %v for keys without a rule", s)
+	}
+	if st := td.Stats(); st.Windows != 0 {
+		t.Fatalf("created %d windows for keys without a rule, want 0", st.Windows)
+	}
+}
+
+func TestDetectorIsolatesApps(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 300))
+	td.OnReport(report("other", "item:1", 300)) // 同名 key，不同应用，不能加在一起
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("counts of different apps were merged: %v", s)
+	}
+	td.OnReport(report("other", "item:1", 300))
+	if s := td.takeSent(); len(s) != 1 || s[0].app != "other" {
+		t.Fatalf("sent = %v, want one batch for app other", s)
+	}
+}
+
+func TestDetectorRenewsInSecondHalfOfTTL(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 600))
+	td.takeSent()
+
+	// 仍然很热，但剩余有效期还超过一半：不重复推送。
+	td.advance(10 * time.Second)
+	td.OnReport(report("demo", "item:1", 600))
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("pushed again with more than half of the TTL left: %v", s)
+	}
+
+	// 剩余有效期不到一半：续期推送。
+	td.advance(21 * time.Second)
+	td.OnReport(report("demo", "item:1", 600))
+	if s := td.takeSent(); len(s) != 1 {
+		t.Fatalf("sent = %v, want a renewal push", s)
+	}
+	if st := td.Stats(); st.Detected != 1 || st.Renewed != 1 {
+		t.Fatalf("Stats = %+v, want 1 detected and 1 renewed", st)
+	}
+}
+
+func TestDetectorCoolsDownAndRedetects(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 600))
+	td.takeSent()
+
+	td.advance(61 * time.Second) // 期间没有上报，热 key 状态过期
+	if keys := td.HotKeys("demo"); len(keys) != 0 {
+		t.Fatalf("HotKeys after expiry = %v, want none", keys)
+	}
+	td.OnReport(report("demo", "item:1", 100))
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("pushed %v after cooling down below the threshold", s)
+	}
+	td.OnReport(report("demo", "item:1", 600))
+	if s := td.takeSent(); len(s) != 1 {
+		t.Fatalf("sent = %v, want a new detection", s)
+	}
+	if st := td.Stats(); st.Detected != 2 {
+		t.Fatalf("Detected = %d, want 2", st.Detected)
+	}
+}
+
+func TestDetectorHotKeysRemainingTTL(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 600, "item:2", 600))
+	td.OnReport(report("other", "item:9", 600))
+	td.advance(10 * time.Second)
+
+	keys := td.HotKeys("demo")
+	if len(keys) != 2 {
+		t.Fatalf("HotKeys(demo) = %v, want 2 keys", keys)
+	}
+	for _, k := range keys {
+		if k.GetTtlMs() != 50_000 || k.GetValueTtlMs() != 10_000 {
+			t.Fatalf("HotKeys returned %v, want ttl 50000ms left and value ttl 10000ms", k)
+		}
+	}
+}
+
+func TestHotKeyBatches(t *testing.T) {
+	keys := make([]*guanlanpb.HotKey, 2500)
+	for i := range keys {
+		keys[i] = &guanlanpb.HotKey{Key: fmt.Sprintf("item:%d", i)}
+	}
+	var sizes []int
+	for _, m := range hotKeyBatches(keys) {
+		sizes = append(sizes, len(m.GetHot().GetKeys()))
+	}
+	if fmt.Sprint(sizes) != "[1000 1000 500]" {
+		t.Fatalf("batch sizes = %v", sizes)
+	}
+	if got := hotKeyBatches(nil); len(got) != 0 {
+		t.Fatalf("hotKeyBatches(nil) = %v, want none", got)
+	}
+}
+
+// benchDetector 返回一个阈值极高的 Detector 和一批 1000 个 key 的上报：key 一直不会变热，
+// 测的是计数、记入窗口的稳态开销，不含判热推送。
+func benchDetector() (*Detector, []*guanlanpb.KeyCount) {
+	rules := []registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: math.MaxUint32, HotTTLMs: 60_000, ValueTTLMs: 10_000}}
+	d := NewDetector(rules, discardLogger)
+	counts := make([]*guanlanpb.KeyCount, 1000)
+	for i := range counts {
+		counts[i] = &guanlanpb.KeyCount{Key: fmt.Sprintf("item:%d", i), Count: 1}
+	}
+	return d, counts
+}
+
+// BenchmarkDetectorOnReport 是单个协程处理上报：每次 OnReport 一批 1000 个 key。
+func BenchmarkDetectorOnReport(b *testing.B) {
+	d, counts := benchDetector()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		d.OnReport("demo", counts)
+	}
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*len(counts)), "ns/key")
+}
+
+// BenchmarkDetectorOnReportParallel 模拟很多 SDK 同时上报同一批 key，竞争分散到 64 个分片的锁上。
+func BenchmarkDetectorOnReportParallel(b *testing.B) {
+	d, counts := benchDetector()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			d.OnReport("demo", counts)
+		}
+	})
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*len(counts)), "ns/key")
+}
+
+// TestNewConnectionGetsHotKeys 验证新连接建立后，Worker 先全量下发当前的热 key。
+func TestNewConnectionGetsHotKeys(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 600))
+	td.OnReport(report("other", "item:2", 600))
+
+	_, c := startServer(t, Config{Handler: td.Detector})
+	stream := connect(t, c, "demo", "i1")
+	msg, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := msg.GetHot().GetKeys()
+	if len(keys) != 1 || keys[0].GetKey() != "item:1" {
+		t.Fatalf("full sync = %v, want only demo's item:1", keys)
+	}
+}

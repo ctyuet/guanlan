@@ -4,38 +4,59 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	guanlanpb "github.com/ctyuet/guanlan/api/proto"
+	"github.com/ctyuet/guanlan/internal/registry"
 )
 
-// TestShutdownWithOpenStreams 验证有双向流存在时，Worker 能在远小于超时时间内关闭。
-// 只调用 GracefulStop 的话，双向流不会自己结束，这里会一直等到 shutdownTimeout。
-func TestShutdownWithOpenStreams(t *testing.T) {
+// TestMain 在所有测试结束后检查有没有遗留的协程。
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
+
+const shutdownTimeout = 5 * time.Second
+
+// startRun 在随机端口上运行 Worker，返回监听地址、触发关闭的函数和 run 的返回值。
+func startRun(t *testing.T, rules []registry.Rule) (addr string, stop context.CancelFunc, runErr <-chan error) {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	defer stop()
-	const shutdownTimeout = 5 * time.Second
-	runErr := make(chan error, 1)
-	go func() { runErr <- run(ctx, slog.New(slog.DiscardHandler), lis, nil, shutdownTimeout) }()
+	errc := make(chan error, 1)
+	go func() {
+		errc <- run(ctx, slog.New(slog.DiscardHandler), lis, rules, shutdownTimeout)
+		close(errc) // 测试和 Cleanup 都可能读它：读走返回值之后，再读会立即返回
+	}()
+	t.Cleanup(func() {
+		stop()
+		<-errc
+	})
+	return lis.Addr().String(), stop, errc
+}
 
-	cc, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+// openChannel 连上 Worker 并发送 Hello。流最多存活 5 秒，行为出错时 Recv 会超时报错，而不是一直卡住。
+func openChannel(t *testing.T, addr string) guanlanpb.Guanlan_ChannelClient {
+	t.Helper()
+	cc, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cc.Close()
-	streamCtx, cancelStream := context.WithCancel(context.Background())
-	defer cancelStream()
-	stream, err := guanlanpb.NewGuanlanClient(cc).Channel(streamCtx, grpc.WaitForReady(true))
+	t.Cleanup(func() { cc.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	stream, err := guanlanpb.NewGuanlanClient(cc).Channel(ctx, grpc.WaitForReady(true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +64,14 @@ func TestShutdownWithOpenStreams(t *testing.T) {
 	if err := stream.Send(hello); err != nil {
 		t.Fatal(err)
 	}
+	return stream
+}
+
+// TestShutdownWithOpenStreams 验证有双向流存在时，Worker 能在远小于超时时间内关闭。
+// 只调用 GracefulStop 的话，双向流不会自己结束，这里会一直等到 shutdownTimeout。
+func TestShutdownWithOpenStreams(t *testing.T) {
+	addr, stop, runErr := startRun(t, nil)
+	stream := openChannel(t, addr)
 	time.Sleep(100 * time.Millisecond) // 让 Worker 登记这条连接
 
 	start := time.Now()
@@ -60,5 +89,45 @@ func TestShutdownWithOpenStreams(t *testing.T) {
 	}
 	if _, err := stream.Recv(); status.Code(err) != codes.Unavailable {
 		t.Fatalf("stream ended with %v, want Unavailable", err)
+	}
+}
+
+// TestRunPushesHotKeys 走一遍 Worker 的完整装配：从文件加载规则，判热结果经广播推给 SDK。
+// 判热模块如果没有接到广播上，这里收不到推送。
+func TestRunPushesHotKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.json")
+	rulesJSON := `[{"app":"demo","prefix":"item:","window_ms":1000,"threshold":500,"hot_ttl_ms":60000,"value_ttl_ms":10000}]`
+	if err := os.WriteFile(path, []byte(rulesJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := loadRules(path)
+	if err != nil {
+		t.Fatalf("loadRules: %v", err)
+	}
+
+	addr, _, _ := startRun(t, rules)
+	stream := openChannel(t, addr)
+	report := &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Report{Report: &guanlanpb.ReportBatch{
+		Counts: []*guanlanpb.KeyCount{{Key: "item:1", Count: 600}, {Key: "user:1", Count: 600}},
+	}}}
+	if err := stream.Send(report); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("waiting for the hot key push: %v", err)
+	}
+	keys := msg.GetHot().GetKeys()
+	if len(keys) != 1 || keys[0].GetKey() != "item:1" || keys[0].GetValueTtlMs() != 10_000 {
+		t.Fatalf("pushed %v, want only item:1 (user:1 has no rule)", keys)
+	}
+}
+
+func TestLoadRules(t *testing.T) {
+	if rules, err := loadRules(""); err != nil || rules != nil {
+		t.Fatalf(`loadRules("") = %v, %v; want no rules and no error`, rules, err)
+	}
+	if _, err := loadRules(filepath.Join(t.TempDir(), "missing.json")); err == nil {
+		t.Fatal("loadRules accepted a missing file")
 	}
 }

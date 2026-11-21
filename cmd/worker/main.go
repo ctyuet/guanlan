@@ -58,10 +58,19 @@ func run(ctx context.Context, logger *slog.Logger, lis net.Listener, rules []reg
 	if err != nil {
 		return err
 	}
-	// TODO: 把规则交给判热模块。目前只打印出来，确认加载正确。
-	logRules(logger, <-ruleSource.Watch(ctx))
+	updates := ruleSource.Watch(ctx)
+	initial := <-updates
+	logRules(logger, initial)
+	detector := worker.NewDetector(initial, logger)
+	go func() {
+		for rs := range updates { // 静态规则只推送一次；换成 etcd 后，这里接收规则变更
+			logRules(logger, rs)
+			detector.SetRules(rs)
+		}
+	}()
 
-	srv := worker.NewServer(worker.Config{Logger: logger})
+	srv := worker.NewServer(worker.Config{Logger: logger, Handler: detector})
+	detector.SetBroadcast(srv.Broadcast)
 	gs := grpc.NewServer(worker.ServerOptions()...)
 	guanlanpb.RegisterGuanlanServer(gs, srv)
 
