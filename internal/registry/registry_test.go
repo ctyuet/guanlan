@@ -1,0 +1,101 @@
+package registry
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStaticDiscovery(t *testing.T) {
+	d := NewStaticDiscovery("a:1", "", "b:2", "a:1")
+	if got, want := d.Addrs(), []string{"a:1", "b:2"}; !slices.Equal(got, want) {
+		t.Fatalf("Addrs() = %v, want %v", got, want)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := d.Watch(ctx)
+	if got := <-ch; !slices.Equal(got, []string{"a:1", "b:2"}) {
+		t.Fatalf("first push = %v", got)
+	}
+
+	cancel()
+	select {
+	case v, ok := <-ch:
+		if ok {
+			t.Fatalf("expected closed channel, got extra push %v", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("channel not closed after ctx cancel")
+	}
+}
+
+const validRules = `[
+  {"app": "demo", "prefix": "item:", "window_ms": 1000, "threshold": 500, "hot_ttl_ms": 60000, "value_ttl_ms": 10000},
+  {"app": "demo", "prefix": "item:vip:", "window_ms": 1000, "threshold": 100, "hot_ttl_ms": 60000, "value_ttl_ms": 5000},
+  {"app": "other", "prefix": "item:", "window_ms": 2000, "threshold": 50, "hot_ttl_ms": 30000, "value_ttl_ms": 3000}
+]`
+
+func TestParseRules(t *testing.T) {
+	rules, err := ParseRules([]byte(validRules))
+	if err != nil {
+		t.Fatalf("ParseRules: %v", err)
+	}
+	if len(rules) != 3 {
+		t.Fatalf("got %d rules, want 3", len(rules))
+	}
+	r := rules[0]
+	if r.Window() != time.Second || r.HotTTL() != time.Minute || r.ValueTTL() != 10*time.Second || r.Threshold != 500 {
+		t.Fatalf("unexpected rule: %+v", r)
+	}
+}
+
+func TestParseRulesErrors(t *testing.T) {
+	tests := []struct {
+		name, json, wantErr string
+	}{
+		{"unknown field", `[{"app":"a","prefix":"p","window_ms":1,"threshold":1,"hot_ttl_ms":1,"value_ttl_ms":1,"ttl":5}]`, "unknown field"},
+		{"missing app", `[{"prefix":"p","window_ms":1,"threshold":1,"hot_ttl_ms":1,"value_ttl_ms":1}]`, "app is empty"},
+		{"zero threshold", `[{"app":"a","prefix":"p","window_ms":1,"hot_ttl_ms":1,"value_ttl_ms":1}]`, "threshold must be > 0"},
+		{"duplicate prefix", `[
+			{"app":"a","prefix":"p","window_ms":1,"threshold":1,"hot_ttl_ms":1,"value_ttl_ms":1},
+			{"app":"a","prefix":"p","window_ms":2,"threshold":2,"hot_ttl_ms":2,"value_ttl_ms":2}]`, "duplicate prefix"},
+		{"not an array", `{"app":"a"}`, "parse rules"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseRules([]byte(tt.json))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestLoadRulesFileAndStaticRuleSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.json")
+	if err := os.WriteFile(path, []byte(validRules), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := LoadRulesFile(path)
+	if err != nil {
+		t.Fatalf("LoadRulesFile: %v", err)
+	}
+
+	src, err := NewStaticRuleSource(rules)
+	if err != nil {
+		t.Fatalf("NewStaticRuleSource: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if got := <-src.Watch(ctx); !slices.Equal(got, rules) {
+		t.Fatalf("Watch pushed %v, want %v", got, rules)
+	}
+
+	if _, err := NewStaticRuleSource([]Rule{{App: "a"}}); err == nil {
+		t.Fatal("NewStaticRuleSource accepted an invalid rule")
+	}
+}
