@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/test/bufconn"
 
@@ -17,6 +18,11 @@ import (
 )
 
 var discardLogger = slog.New(slog.DiscardHandler)
+
+// TestMain 在所有测试结束后检查有没有遗留的协程：Client 关闭后，上报、收发、重连等常驻协程都必须退出。
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 // testWorker 在内存连接上运行一个 Worker。stop 之后再 start，会在一条新的内存连接上启动
 // 一个全新的 Worker，用来模拟 Worker 重启。
@@ -211,6 +217,44 @@ func TestClientCloseWhileWorkerDown(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("Close did not return while the worker was down")
+	}
+}
+
+// stuckServer 是一个不配合关闭的 Worker：收到 Hello 之后既不再读，也不结束这条流。
+type stuckServer struct {
+	guanlanpb.UnimplementedGuanlanServer
+}
+
+func (stuckServer) Channel(stream guanlanpb.Guanlan_ChannelServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+// TestCloseGivesUpOnUnresponsiveWorker 验证 Worker 不响应时，Close 等满 closeTimeout 就强制关闭，
+// 不会一直卡住；也验证它确实等过，而不是一上来就放弃。
+func TestCloseGivesUpOnUnresponsiveWorker(t *testing.T) {
+	lis := bufconn.Listen(1 << 20)
+	gs := grpc.NewServer()
+	guanlanpb.RegisterGuanlanServer(gs, stuckServer{})
+	go gs.Serve(lis)
+	t.Cleanup(gs.Stop)
+
+	c, err := NewClient(WithApp("demo"), WithWorkers("passthrough:///bufnet"), WithLogger(discardLogger),
+		withDialOptions(grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) })),
+		withBackoff(backoffConfig{base: 10 * time.Millisecond, max: 100 * time.Millisecond, stableAfter: time.Second}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "client to connect", func() bool { return c.connectedWorkers() == 1 })
+
+	start := time.Now()
+	c.Close()
+	took := time.Since(start)
+	if took < closeTimeout-100*time.Millisecond || took > closeTimeout+time.Second {
+		t.Fatalf("Close took %v, want about the %v close timeout", took, closeTimeout)
 	}
 }
 

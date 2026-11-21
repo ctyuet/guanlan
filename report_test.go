@@ -1,14 +1,19 @@
 package guanlan
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"unsafe"
 
+	"google.golang.org/grpc"
+
 	guanlanpb "github.com/ctyuet/guanlan/api/proto"
+	"github.com/ctyuet/guanlan/internal/hashring"
 )
 
 // countingHandler 是测试用的 worker.Handler，按 key 累加收到的计数。
@@ -30,6 +35,8 @@ func (h *countingHandler) OnReport(_ string, counts []*guanlanpb.KeyCount) {
 		h.counts[kc.GetKey()] += uint64(kc.GetCount())
 	}
 }
+
+func (h *countingHandler) HotKeys(string) []*guanlanpb.HotKey { return nil }
 
 func (h *countingHandler) get(key string) uint64 {
 	h.mu.Lock()
@@ -197,6 +204,62 @@ func TestReportSplitsLargePeriods(t *testing.T) {
 	waitFor(t, "all keys to arrive", func() bool { keys, _ := h.snapshot(); return keys == n })
 	if _, batches := h.snapshot(); batches != 3 {
 		t.Fatalf("worker received %d batches, want 3", batches)
+	}
+}
+
+// TestReportRoutedToOwnerWorker 连两个 Worker，验证每个 key 只发给它在哈希环上的归属节点，
+// 一个不多、一个不少。单 Worker 的测试发现不了路由错误：所有 key 本来就都归它。
+func TestReportRoutedToOwnerWorker(t *testing.T) {
+	ha, hb := newCountingHandler(), newCountingHandler()
+	wa, wb := startTestWorkerWith(t, ha), startTestWorkerWith(t, hb)
+	const addrA, addrB = "passthrough:///bufnet-a", "passthrough:///bufnet-b"
+	dial := func(ctx context.Context, addr string) (net.Conn, error) {
+		switch addr {
+		case "bufnet-a":
+			return wa.dial(ctx, addr)
+		case "bufnet-b":
+			return wb.dial(ctx, addr)
+		}
+		return nil, fmt.Errorf("unknown address %q", addr)
+	}
+	c, err := NewClient(WithApp("demo"), WithWorkers(addrA, addrB), WithLogger(discardLogger),
+		withDialOptions(grpc.WithContextDialer(dial)),
+		withBackoff(backoffConfig{base: 10 * time.Millisecond, max: 100 * time.Millisecond, stableAfter: time.Second}),
+		withReportInterval(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	waitFor(t, "both workers to connect", func() bool {
+		return c.connectedWorkers() == 2 && wa.hasSession("demo", c.InstanceID()) && wb.hasSession("demo", c.InstanceID())
+	})
+
+	const n = 1000
+	for i := range n {
+		c.Report(fmt.Sprintf("item:%d", i))
+	}
+	c.flush()
+	waitFor(t, "all keys to arrive", func() bool {
+		ka, _ := ha.snapshot()
+		kb, _ := hb.snapshot()
+		return ka+kb == n
+	})
+
+	ring := hashring.New([]string{addrA, addrB}, 0)
+	owned := map[string]int{}
+	for i := range n {
+		key := fmt.Sprintf("item:%d", i)
+		owner, other := ha, hb
+		if ring.Get(key) == addrB {
+			owner, other = hb, ha
+		}
+		if owner.get(key) != 1 || other.get(key) != 0 {
+			t.Fatalf("key %s: owner got %d, the other worker got %d; want 1 and 0", key, owner.get(key), other.get(key))
+		}
+		owned[ring.Get(key)]++
+	}
+	if owned[addrA] == 0 || owned[addrB] == 0 {
+		t.Fatalf("keys per worker = %v, want both workers to own some keys", owned)
 	}
 }
 
