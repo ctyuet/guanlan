@@ -1,0 +1,59 @@
+// Guanlan（观澜）SDK 与 Worker 之间的协议。
+syntax = "proto3";
+
+package guanlan.v1;
+
+option go_package = "github.com/ctyuet/guanlan/api/proto;guanlanpb";
+
+// 每个 SDK 实例与每个 Worker 之间保持一条长期存在的双向流。
+// 流建立后，SDK 发送的第一条消息必须是 Hello。
+service Guanlan {
+  rpc Channel(stream ClientMessage) returns (stream ServerMessage);
+}
+
+message ClientMessage {
+  oneof body {
+    Hello       hello      = 1;   // 连接建立后的第一条消息
+    ReportBatch report     = 2;
+    Invalidate  invalidate = 3;
+  }
+}
+
+message Hello {
+  string app         = 1;
+  string instance_id = 2;
+}
+
+message ReportBatch {
+  repeated KeyCount counts = 1;
+}
+
+message KeyCount {
+  string key   = 1;
+  uint32 count = 2;
+}
+
+message Invalidate {
+  string key = 1;
+}
+
+message ServerMessage {
+  oneof body {
+    HotKeyBatch hot   = 1;   // 判热、续期、新连接全量下发都用它，按批发送
+    Evict       evict = 2;   // 失效通知
+  }
+}
+
+message HotKeyBatch {
+  repeated HotKey keys = 1;
+}
+
+message HotKey {
+  string key          = 1;
+  uint32 ttl_ms       = 2;   // 热 key 状态的有效期，续期时刷新
+  uint32 value_ttl_ms = 3;   // 本地值的有效期，来自规则，SDK 写入本地值时使用，不随续期延长
+}
+
+message Evict {
+  string key = 1;
+}
