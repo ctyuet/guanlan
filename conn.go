@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,8 +18,16 @@ import (
 	guanlanpb "github.com/ctyuet/guanlan/api/proto"
 )
 
-// sendQueueSize 是每个 Worker 的上报发送队列长度（单位：批）。
-const sendQueueSize = 64
+const (
+	// sendQueueSize 是每个 Worker 的上报发送队列长度（单位：批）。
+	sendQueueSize = 64
+
+	// closeTimeout 是优雅关闭一条连接的最长等待时间：发完剩余消息，并等 Worker 读完。
+	closeTimeout = time.Second
+)
+
+// errClosing 表示发送协程已经发完剩余消息并半关闭了流。
+var errClosing = errors.New("connection closing")
 
 // workerConn 管理到单个 Worker 的连接：一个长期存在的 grpc.ClientConn，
 // 加上一条 Channel 流。流断开后按指数退避重开，重开后重新发送 Hello。
@@ -35,17 +44,20 @@ type workerConn struct {
 	connected atomic.Bool
 	dropped   atomic.Uint64 // 因断开或队列满而丢弃的消息数
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	closing   chan struct{} // 关闭后：发完剩余消息、半关闭流，不再重连
+	closeOnce sync.Once
+	cancel    context.CancelFunc
+	done      chan struct{}
 }
 
-func newWorkerConn(parent context.Context, addr string, hello *guanlanpb.Hello, o options,
+func newWorkerConn(addr string, hello *guanlanpb.Hello, o options,
 	logger *slog.Logger, onMessage func(string, *ServerMessage)) (*workerConn, error) {
 	cc, err := grpc.NewClient(addr, dialOptions(o)...)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(parent)
+	// 连接的生命周期只由 shutdown 控制，不跟随 Client 的 ctx：关闭时要先优雅地发完最后一批。
+	ctx, cancel := context.WithCancel(context.Background())
 	wc := &workerConn{
 		addr:      addr,
 		hello:     hello,
@@ -55,6 +67,7 @@ func newWorkerConn(parent context.Context, addr string, hello *guanlanpb.Hello, 
 		logger:    logger.With("worker", addr),
 		onMessage: onMessage,
 		sendq:     make(chan *guanlanpb.ClientMessage, sendQueueSize),
+		closing:   make(chan struct{}),
 		cancel:    cancel,
 		done:      make(chan struct{}),
 	}
@@ -86,10 +99,31 @@ func dialOptions(o options) []grpc.DialOption {
 	return append(opts, o.dialOpts...)
 }
 
-// close 停止重连并关闭连接，等待后台协程退出。
-func (wc *workerConn) close() {
+// shutdown 优雅关闭连接，返回时后台协程都已退出。
+//
+// 连接正常时，发送协程先发完队列里剩余的消息，再半关闭流；Worker 读完后结束这条流，
+// 这样已经入队的计数不会因为关闭而丢失。最多等 timeout，之后强制关闭。没有连上时直接关闭。
+func (wc *workerConn) shutdown(timeout time.Duration) {
+	wc.closeOnce.Do(func() { close(wc.closing) })
+	if wc.connected.Load() {
+		t := time.NewTimer(timeout)
+		select {
+		case <-wc.done:
+		case <-t.C:
+		}
+		t.Stop()
+	}
 	wc.cancel()
 	<-wc.done
+}
+
+func (wc *workerConn) isClosing() bool {
+	select {
+	case <-wc.closing:
+		return true
+	default:
+		return false
+	}
 }
 
 // send 把消息交给发送协程，不会阻塞，返回是否放入了队列。
@@ -115,7 +149,7 @@ func (wc *workerConn) send(msg *guanlanpb.ClientMessage) bool {
 	}
 }
 
-// run 维持到 Worker 的流，断开后按指数退避重开，直到 ctx 结束。
+// run 维持到 Worker 的流，断开后按指数退避重开，直到被关闭。
 func (wc *workerConn) run(ctx context.Context) {
 	defer close(wc.done)
 	defer wc.cc.Close()
@@ -123,7 +157,7 @@ func (wc *workerConn) run(ctx context.Context) {
 	delay := wc.backoff.base
 	for {
 		connectedFor, err := wc.serve(ctx)
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || wc.isClosing() {
 			return
 		}
 		if connectedFor >= wc.backoff.stableAfter {
@@ -135,6 +169,9 @@ func (wc *workerConn) run(ctx context.Context) {
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-wc.closing:
 			t.Stop()
 			return
 		case <-t.C:
@@ -177,11 +214,15 @@ func (wc *workerConn) serve(ctx context.Context) (time.Duration, error) {
 		cancel()
 		<-sendErr
 	case err = <-sendErr:
-		if errors.Is(err, io.EOF) {
-			err = <-recvErr // 流已结束，Recv 会立即返回真正的原因
+		if errors.Is(err, errClosing) || errors.Is(err, io.EOF) {
+			// errClosing：已经半关闭，等 Worker 读完剩余消息、结束这条流，Recv 会返回 io.EOF；
+			// io.EOF：流已经结束，Recv 会立即返回真正的原因。
+			// Worker 迟迟不结束时，shutdown 超时后会取消 ctx，Recv 同样会返回。
+			err = <-recvErr
+		} else {
+			cancel()
+			<-recvErr
 		}
-		cancel()
-		<-recvErr
 	}
 	return time.Since(connectedAt), err
 }
@@ -192,6 +233,19 @@ func (wc *workerConn) sendLoop(ctx context.Context, stream guanlanpb.Guanlan_Cha
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-wc.closing:
+			// 发完队列里剩下的消息，再半关闭流，让 Worker 读完后正常结束这条流。
+			for {
+				select {
+				case msg := <-wc.sendq:
+					if err := stream.Send(msg); err != nil {
+						return err
+					}
+				default:
+					_ = stream.CloseSend() // 总是返回 nil
+					return errClosing
+				}
+			}
 		case msg := <-wc.sendq:
 			if err := stream.Send(msg); err != nil {
 				return err

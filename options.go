@@ -16,9 +16,10 @@ type options struct {
 	logger  *slog.Logger
 
 	// 以下只供测试使用。
-	dialOpts []grpc.DialOption
-	backoff  backoffConfig
-	onServer func(addr string, msg *ServerMessage)
+	dialOpts       []grpc.DialOption
+	backoff        backoffConfig
+	reportInterval time.Duration
+	onServer       func(addr string, msg *ServerMessage)
 }
 
 // backoffConfig 是断线重连的指数退避参数。
@@ -36,8 +37,9 @@ var defaultBackoff = backoffConfig{
 
 func defaultOptions() options {
 	return options{
-		logger:  slog.Default(),
-		backoff: defaultBackoff,
+		logger:         slog.Default(),
+		backoff:        defaultBackoff,
+		reportInterval: defaultReportInterval,
 	}
 }
 
@@ -68,6 +70,11 @@ func withDialOptions(opts ...grpc.DialOption) Option {
 // withBackoff 覆盖重连退避参数，测试时用来缩短等待。
 func withBackoff(b backoffConfig) Option {
 	return func(o *options) { o.backoff = b }
+}
+
+// withReportInterval 覆盖上报周期，测试时用来缩短或拉长等待。
+func withReportInterval(d time.Duration) Option {
+	return func(o *options) { o.reportInterval = d }
 }
 
 // withServerMessageHook 在收到 Worker 推送时回调，测试时用来观察推送。

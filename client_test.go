@@ -21,6 +21,8 @@ var discardLogger = slog.New(slog.DiscardHandler)
 // testWorker 在内存连接上运行一个 Worker。stop 之后再 start，会在一条新的内存连接上启动
 // 一个全新的 Worker，用来模拟 Worker 重启。
 type testWorker struct {
+	handler worker.Handler // 可选，接收上报
+
 	mu  sync.Mutex
 	lis *bufconn.Listener
 	srv *worker.Server
@@ -28,8 +30,12 @@ type testWorker struct {
 }
 
 func startTestWorker(t *testing.T) *testWorker {
+	return startTestWorkerWith(t, nil)
+}
+
+func startTestWorkerWith(t *testing.T, h worker.Handler) *testWorker {
 	t.Helper()
-	w := &testWorker{}
+	w := &testWorker{handler: h}
 	w.start()
 	t.Cleanup(w.stop)
 	return w
@@ -37,7 +43,7 @@ func startTestWorker(t *testing.T) *testWorker {
 
 func (w *testWorker) start() {
 	lis := bufconn.Listen(1 << 20)
-	srv := worker.NewServer(worker.Config{Logger: discardLogger})
+	srv := worker.NewServer(worker.Config{Logger: discardLogger, Handler: w.handler})
 	gs := grpc.NewServer(worker.ServerOptions()...)
 	guanlanpb.RegisterGuanlanServer(gs, srv)
 	go gs.Serve(lis)
@@ -72,6 +78,28 @@ func (w *testWorker) dial(ctx context.Context, _ string) (net.Conn, error) {
 func (w *testWorker) hasSession(app, instanceID string) bool {
 	return slices.ContainsFunc(w.server().Sessions(), func(s worker.SessionInfo) bool {
 		return s.App == app && s.InstanceID == instanceID
+	})
+}
+
+// connectedWorkers 返回 SDK 一侧已经建好流的 Worker 数。
+func (c *Client) connectedWorkers() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, wc := range c.conns {
+		if wc.connected.Load() {
+			n++
+		}
+	}
+	return n
+}
+
+// waitConnected 等两边都认为连接已建立：Worker 登记了这个实例，SDK 也标记为已连接。
+// 只看 Worker 一侧不够：SDK 可能还没来得及标记，这时 flush 会把计数当作断开丢弃。
+func waitConnected(t *testing.T, w *testWorker, c *Client) {
+	t.Helper()
+	waitFor(t, "client and worker to connect", func() bool {
+		return c.connectedWorkers() == 1 && w.hasSession("demo", c.InstanceID())
 	})
 }
 

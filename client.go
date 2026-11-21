@@ -12,8 +12,11 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	guanlanpb "github.com/ctyuet/guanlan/api/proto"
+	"github.com/ctyuet/guanlan/internal/hashring"
 	"github.com/ctyuet/guanlan/internal/registry"
 )
 
@@ -22,16 +25,24 @@ type ServerMessage = guanlanpb.ServerMessage
 
 // Client 连接所有 Worker，负责上报访问计数和接收热 key 推送。
 //
-// 它与每个 Worker 各保持一条长连接，节点列表由 Discovery 提供。
+// 它与每个 Worker 各保持一条长连接：key 按一致性哈希归属到唯一的 Worker，
+// 而热 key 推送可能来自任何一个 Worker。节点列表由 Discovery 提供。
 type Client struct {
 	opts       options
 	instanceID string
 	logger     *slog.Logger
 	discovery  registry.Discovery
 
-	cancel    context.CancelFunc
-	done      chan struct{}
-	closeOnce sync.Once
+	counter      *counter
+	ring         atomic.Pointer[hashring.Ring]
+	oversizeKeys atomic.Uint64 // 超过 MaxKeyLen、没有上报的 key 数
+	droppedKeys  atomic.Uint64 // 没有可用 Worker 或与归属 Worker 断开而丢弃的 key 数
+
+	cancel       context.CancelFunc // 停止跟随 Discovery，并关闭所有连接
+	done         chan struct{}
+	reportCancel context.CancelFunc
+	reportDone   chan struct{}
+	closeOnce    sync.Once
 
 	mu    sync.Mutex
 	conns map[string]*workerConn // 按 Worker 地址
@@ -53,43 +64,109 @@ func NewClient(opts ...Option) (*Client, error) {
 
 	instanceID := newInstanceID()
 	ctx, cancel := context.WithCancel(context.Background())
+	reportCtx, reportCancel := context.WithCancel(context.Background())
 	c := &Client{
-		opts:       o,
-		instanceID: instanceID,
-		logger:     o.logger.With("component", "guanlan", "app", o.app, "instance", instanceID),
-		discovery:  discovery,
-		cancel:     cancel,
-		done:       make(chan struct{}),
-		conns:      make(map[string]*workerConn),
+		opts:         o,
+		instanceID:   instanceID,
+		logger:       o.logger.With("component", "guanlan", "app", o.app, "instance", instanceID),
+		discovery:    discovery,
+		counter:      newCounter(),
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		reportCancel: reportCancel,
+		reportDone:   make(chan struct{}),
+		conns:        make(map[string]*workerConn),
 	}
+	c.ring.Store(hashring.New(nil, 0))
 	go c.watchWorkers(ctx)
+	go c.reportLoop(reportCtx)
 	return c, nil
 }
 
 // InstanceID 返回本实例的标识，格式为“主机名-进程号-随机串”。
 func (c *Client) InstanceID() string { return c.instanceID }
 
-// Close 关闭所有连接并等待后台协程退出。可以重复调用。
+// Report 记录一次对 key 的访问。它只在内存里计数，不访问网络、不会阻塞，可以放在业务的热路径上。
+// 计数每个上报周期（默认 500ms）批量发给 key 的归属 Worker。
+//
+// 空 key 和超过 MaxKeyLen 字节的 key 不上报。Close 之后调用不会出错，计数会被丢弃。
+func (c *Client) Report(key string) {
+	if key == "" {
+		return
+	}
+	if len(key) > MaxKeyLen {
+		c.oversizeKeys.Add(1)
+		return
+	}
+	c.counter.add(key)
+}
+
+// Close 发出最后一批计数，优雅关闭所有连接，并等待后台协程退出。可以重复调用。
+//
+// 每条连接最多等待 1 秒，让 Worker 读完剩余的消息；Worker 不可用时立即关闭。
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
+		c.reportCancel()
+		<-c.reportDone
+		c.flush() // 最后一批：在关闭连接之前放进发送队列
 		c.cancel()
 		<-c.done
 	})
 	return nil
 }
 
-// watchWorkers 跟随 Discovery 推送的节点列表，新建或关闭到各 Worker 的连接。
+// reportLoop 每个上报周期把计数打包发出。
+func (c *Client) reportLoop(ctx context.Context) {
+	defer close(c.reportDone)
+	t := time.NewTicker(c.opts.reportInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c.flush()
+		}
+	}
+}
+
+// flush 换下当前周期的计数表，按哈希环分组、拆批，交给各 Worker 的连接发送。
+func (c *Client) flush() {
+	tables := c.counter.swap()
+	if len(tables) == 0 {
+		return
+	}
+	batches, dropped := buildBatches(tables, c.ring.Load().Get, maxBatchKeys)
+	c.droppedKeys.Add(uint64(dropped))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for addr, bs := range batches {
+		wc := c.conns[addr]
+		for _, b := range bs {
+			msg := &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Report{Report: &guanlanpb.ReportBatch{Counts: b}}}
+			if wc == nil || !wc.send(msg) {
+				c.droppedKeys.Add(uint64(len(b)))
+			}
+		}
+	}
+}
+
+// watchWorkers 跟随 Discovery 推送的节点列表，新建或关闭到各 Worker 的连接，并重建哈希环。
 // 节点是否在列表里只由 Discovery 决定；连接断开只会触发重连，不会移除节点，
-// 这样所有实例看到的节点列表始终一致。
+// 这样所有实例的哈希环始终一致。
 func (c *Client) watchWorkers(ctx context.Context) {
 	defer close(c.done)
 	for addrs := range c.discovery.Watch(ctx) {
-		c.updateWorkers(ctx, addrs)
+		if ctx.Err() != nil {
+			break // 已经在关闭，不再建新连接
+		}
+		c.updateWorkers(addrs)
 	}
-	c.updateWorkers(ctx, nil) // ctx 已结束：关闭所有连接
+	c.updateWorkers(nil) // ctx 已结束：优雅关闭所有连接
 }
 
-func (c *Client) updateWorkers(ctx context.Context, addrs []string) {
+func (c *Client) updateWorkers(addrs []string) {
 	want := make(map[string]bool, len(addrs))
 	for _, a := range addrs {
 		want[a] = true
@@ -107,7 +184,7 @@ func (c *Client) updateWorkers(ctx context.Context, addrs []string) {
 		if _, ok := c.conns[addr]; ok {
 			continue
 		}
-		wc, err := newWorkerConn(ctx, addr, c.hello(), c.opts, c.logger, c.handleServerMessage)
+		wc, err := newWorkerConn(addr, c.hello(), c.opts, c.logger, c.handleServerMessage)
 		if err != nil {
 			c.logger.Error("create worker connection", "worker", addr, "err", err)
 			continue
@@ -116,9 +193,14 @@ func (c *Client) updateWorkers(ctx context.Context, addrs []string) {
 	}
 	c.mu.Unlock()
 
+	// 连接先建好再换环，这样 flush 按新环路由时一定能找到连接。
+	c.ring.Store(hashring.New(addrs, 0))
+
+	var wg sync.WaitGroup
 	for _, wc := range stale {
-		wc.close()
+		wg.Go(func() { wc.shutdown(closeTimeout) })
 	}
+	wg.Wait()
 }
 
 func (c *Client) hello() *guanlanpb.Hello {
