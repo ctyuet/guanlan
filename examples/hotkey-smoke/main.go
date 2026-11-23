@@ -3,7 +3,7 @@
 // 先启动 Worker，再运行：
 //
 //	go run ./cmd/worker -rules examples/rules.json
-//	go run ./examples/hotkey-smoke -worker 127.0.0.1:7700 -key item:42 -rate 5000
+//	go -C examples run ./hotkey-smoke -worker 127.0.0.1:7700 -key item:42 -rate 5000
 //
 // 判热用时 = 达到规则阈值所需的时间 + 最多一个上报周期（默认 500ms）+ 推送耗时。
 // 以阈值 500 次/秒、速率 5000 次/秒为例，预期在 100～600ms 之间。

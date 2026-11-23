@@ -506,7 +506,8 @@ Go 生态里的同类项目规模较小，思路也有所不同：
 | SDK 调试接口：`Stats()`、事件钩子 | v0.2 | 已实现 |
 | 按字节限制本地缓存容量（`WithMaxBytes`） | v0.2 | 规划 |
 | Worker 调试接口：`/debug/stats`、`/debug/hotkeys`、pprof | v0.2 | 已实现 |
-| 演示服务、压测工具 | v0.2 | 规划 |
+| 演示服务（`examples/demo-server`：本地缓存 → Redis → 模拟 DB，`-guanlan=on/off` 对照，调试接口） | v0.2 | 已实现 |
+| 压测工具 | v0.2 | 规划 |
 | etcd 版 `Discovery`、Worker 注册、多 Worker 与哈希环重建、优雅下线（先注销再关闭）、续租约前自检 | v0.3 | 规划 |
 | 失效广播与禁写窗口、etcd 版 `RuleSource`、降级、Worker 不可达时长统计 | v0.4 | 规划 |
 | Worker 空闲窗口回收、判热防抖动 | v0.4 | 规划 |
