@@ -87,10 +87,10 @@ type SessionInfo struct {
 
 // Stats 是 Server 的计数器快照。
 type Stats struct {
-	Sessions       int    // 当前连接数
-	ReportBatches  uint64 // 收到的上报批次数
-	ReportedKeys   uint64 // 收到的 key 条数（每个 KeyCount 算一条）
-	SlowDisconnect uint64 // 因发送队列满被断开的连接数
+	Sessions       int    `json:"sessions"`         // 当前连接数
+	ReportBatches  uint64 `json:"report_batches"`   // 收到的上报批次数
+	ReportedKeys   uint64 `json:"reported_keys"`    // 收到的 key 条数（每个 KeyCount 算一条）
+	SlowDisconnect uint64 `json:"slow_disconnects"` // 因发送队列满被断开的连接数
 }
 
 // Server 实现 guanlanpb.GuanlanServer。

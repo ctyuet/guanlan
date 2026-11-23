@@ -286,3 +286,43 @@ func TestNewConnectionGetsHotKeys(t *testing.T) {
 		t.Fatalf("full sync = %v, want only demo's item:1", keys)
 	}
 }
+
+// TestDetectorHotKeyList：续期不改变判热时刻；冷却后重新判热时刻更新。
+func TestDetectorHotKeyList(t *testing.T) {
+	td := newTestDetector()
+	t0 := td.now()
+	td.OnReport(report("demo", "item:1", 600))
+	td.advance(time.Second)
+	td.OnReport(report("other", "item:9", 600))
+	td.advance(30 * time.Second)
+	td.OnReport(report("demo", "item:1", 600)) // t0+31s：剩余不到一半，续期
+
+	all := td.HotKeyList("")
+	if len(all) != 2 || all[0].App != "demo" || all[1].App != "other" {
+		t.Fatalf("HotKeyList(\"\") = %+v, want demo then other", all)
+	}
+	if got := all[0]; !got.DetectedAt.Equal(t0) || !got.ExpiresAt.Equal(t0.Add(91*time.Second)) {
+		t.Fatalf("after renewal: %+v, want detected at t0 and expiring at t0+91s", got)
+	}
+	if only := td.HotKeyList("other"); len(only) != 1 || only[0].Key != "item:9" {
+		t.Fatalf("HotKeyList(other) = %+v", only)
+	}
+
+	td.advance(2 * time.Minute) // 都过期了
+	if l := td.HotKeyList(""); len(l) != 0 {
+		t.Fatalf("HotKeyList after expiry = %+v, want none", l)
+	}
+	td.OnReport(report("demo", "item:1", 600))
+	if l := td.HotKeyList("demo"); len(l) != 1 || !l[0].DetectedAt.Equal(td.now()) {
+		t.Fatalf("after re-detection: %+v, want a new detection time", l)
+	}
+}
+
+func TestDetectorCountsKeys(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 1, "item:2", 1, "user:1", 1))
+	td.OnReport(report("nobody", "item:1", 1))
+	if st := td.Stats(); st.CountedKeys != 2 || st.IgnoredKeys != 2 {
+		t.Fatalf("Stats = %+v, want 2 counted and 2 ignored", st)
+	}
+}

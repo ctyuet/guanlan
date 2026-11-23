@@ -1,8 +1,10 @@
 package worker
 
 import (
+	"cmp"
 	"hash/maphash"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +21,7 @@ const numDetectorShards = 64
 type appKey struct{ app, key string }
 
 type hotState struct {
+	detectedAt time.Time // 这一轮判热的时刻，续期不改变它
 	expiresAt  time.Time
 	ttlMs      uint32
 	valueTTLMs uint32
@@ -46,6 +49,8 @@ type Detector struct {
 
 	detected atomic.Uint64 // 新判热的次数
 	renewed  atomic.Uint64 // 续期推送的次数
+	counted  atomic.Uint64 // 匹配规则、计入窗口的 key 条数
+	ignored  atomic.Uint64 // 没有匹配规则、直接丢弃的 key 条数
 }
 
 // NewDetector 用给定的规则创建 Detector。logger 为 nil 时使用 slog.Default()。
@@ -82,12 +87,14 @@ func (d *Detector) OnReport(app string, counts []*guanlanpb.KeyCount) {
 	rules := d.rules.Load()
 	now := d.now()
 	var push []*guanlanpb.HotKey
+	var counted uint64
 	for _, kc := range counts {
 		key := kc.GetKey()
 		rule, ok := rules.Match(app, key)
 		if !ok {
 			continue
 		}
+		counted++
 		k := appKey{app, key}
 		s := d.shard(key)
 
@@ -103,9 +110,13 @@ func (d *Detector) OnReport(app string, counts []*guanlanpb.KeyCount) {
 			st, wasHot := s.hot[k]
 			// 新判热、已经过期，或者剩余有效期不到一半：推送并重置到期时间。
 			if !wasHot || st.expiresAt.Sub(now) <= rule.HotTTL()/2 {
-				s.hot[k] = hotState{expiresAt: now.Add(rule.HotTTL()), ttlMs: rule.HotTTLMs, valueTTLMs: rule.ValueTTLMs}
 				detected = !wasHot || now.After(st.expiresAt)
 				renewed = !detected
+				detectedAt := st.detectedAt
+				if detected {
+					detectedAt = now
+				}
+				s.hot[k] = hotState{detectedAt: detectedAt, expiresAt: now.Add(rule.HotTTL()), ttlMs: rule.HotTTLMs, valueTTLMs: rule.ValueTTLMs}
 			}
 		}
 		s.mu.Unlock()
@@ -121,6 +132,8 @@ func (d *Detector) OnReport(app string, counts []*guanlanpb.KeyCount) {
 		}
 		push = append(push, &guanlanpb.HotKey{Key: key, TtlMs: rule.HotTTLMs, ValueTtlMs: rule.ValueTTLMs})
 	}
+	d.counted.Add(counted)
+	d.ignored.Add(uint64(len(counts)) - counted)
 
 	if len(push) > 0 && d.broadcast != nil {
 		for _, msg := range hotKeyBatches(push) {
@@ -151,17 +164,53 @@ func (d *Detector) HotKeys(app string) []*guanlanpb.HotKey {
 	return out
 }
 
+// HotKeyInfo 描述一个热 key 的状态，供调试接口使用。
+type HotKeyInfo struct {
+	App        string    `json:"app"`
+	Key        string    `json:"key"`
+	DetectedAt time.Time `json:"detected_at"` // 这一轮判热的时刻，续期不改变它
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// HotKeyList 返回当前未过期的热 key，app 为空时返回所有应用的，按应用、判热时刻、key 排序。
+// 它只读取，不清理过期的状态。
+func (d *Detector) HotKeyList(app string) []HotKeyInfo {
+	now := d.now()
+	out := []HotKeyInfo{}
+	for i := range d.shards {
+		s := &d.shards[i]
+		s.mu.Lock()
+		for k, st := range s.hot {
+			if (app == "" || k.app == app) && now.Before(st.expiresAt) {
+				out = append(out, HotKeyInfo{App: k.app, Key: k.key, DetectedAt: st.detectedAt, ExpiresAt: st.expiresAt})
+			}
+		}
+		s.mu.Unlock()
+	}
+	slices.SortFunc(out, func(a, b HotKeyInfo) int {
+		return cmp.Or(cmp.Compare(a.App, b.App), a.DetectedAt.Compare(b.DetectedAt), cmp.Compare(a.Key, b.Key))
+	})
+	return out
+}
+
 // DetectorStats 是 Detector 的计数器快照。
 type DetectorStats struct {
-	Windows  int    // 当前的窗口数
-	HotKeys  int    // 当前的热 key 状态数（可能包含已过期、尚未清理的）
-	Detected uint64 // 新判热的次数
-	Renewed  uint64 // 续期推送的次数
+	Windows     int    `json:"windows"`      // 当前的窗口数
+	HotKeys     int    `json:"hot_keys"`     // 当前的热 key 状态数（可能包含已过期、尚未清理的）
+	Detected    uint64 `json:"detected"`     // 新判热的次数
+	Renewed     uint64 `json:"renewed"`      // 续期推送的次数
+	CountedKeys uint64 `json:"counted_keys"` // 匹配规则、计入窗口的 key 条数
+	IgnoredKeys uint64 `json:"ignored_keys"` // 没有匹配规则、直接丢弃的 key 条数
 }
 
 // Stats 返回计数器快照。
 func (d *Detector) Stats() DetectorStats {
-	st := DetectorStats{Detected: d.detected.Load(), Renewed: d.renewed.Load()}
+	st := DetectorStats{
+		Detected:    d.detected.Load(),
+		Renewed:     d.renewed.Load(),
+		CountedKeys: d.counted.Load(),
+		IgnoredKeys: d.ignored.Load(),
+	}
 	for i := range d.shards {
 		s := &d.shards[i]
 		s.mu.Lock()

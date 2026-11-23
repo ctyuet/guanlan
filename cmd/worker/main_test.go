@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,24 +29,42 @@ func TestMain(m *testing.M) {
 
 const shutdownTimeout = 5 * time.Second
 
-// startRun 在随机端口上运行 Worker，返回监听地址、触发关闭的函数和 run 的返回值。
+// startRun 在随机端口上运行 Worker，返回 gRPC 监听地址、触发关闭的函数和 run 的返回值。
 func startRun(t *testing.T, rules []registry.Rule) (addr string, stop context.CancelFunc, runErr <-chan error) {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	addr, _, stop, runErr = startRunWithDebug(t, rules, false)
+	return addr, stop, runErr
+}
+
+// startRunWithDebug 和 startRun 相同；debug 为 true 时同时在随机端口上开启调试接口，返回它的地址。
+func startRunWithDebug(t *testing.T, rules []registry.Rule, debug bool) (addr, debugAddr string, stop context.CancelFunc, runErr <-chan error) {
+	t.Helper()
+	lis := listenLocal(t)
+	var debugLis net.Listener
+	if debug {
+		debugLis = listenLocal(t)
+		debugAddr = debugLis.Addr().String()
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
 	go func() {
-		errc <- run(ctx, slog.New(slog.DiscardHandler), lis, rules, shutdownTimeout)
+		errc <- run(ctx, slog.New(slog.DiscardHandler), lis, debugLis, rules, shutdownTimeout)
 		close(errc) // 测试和 Cleanup 都可能读它：读走返回值之后，再读会立即返回
 	}()
 	t.Cleanup(func() {
 		stop()
 		<-errc
 	})
-	return lis.Addr().String(), stop, errc
+	return lis.Addr().String(), debugAddr, stop, errc
+}
+
+func listenLocal(t *testing.T) net.Listener {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lis
 }
 
 // openChannel 连上 Worker 并发送 Hello。流最多存活 5 秒，行为出错时 Recv 会超时报错，而不是一直卡住。
@@ -129,5 +150,51 @@ func TestLoadRules(t *testing.T) {
 	}
 	if _, err := loadRules(filepath.Join(t.TempDir(), "missing.json")); err == nil {
 		t.Fatal("loadRules accepted a missing file")
+	}
+}
+
+// TestRunServesDebug：调试接口在单独的端口上，能看到连接和判热结果；Worker 关闭后端口随之关闭。
+func TestRunServesDebug(t *testing.T) {
+	rules := []registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: 500, HotTTLMs: 60_000, ValueTTLMs: 10_000}}
+	addr, debugAddr, stop, runErr := startRunWithDebug(t, rules, true)
+	stream := openChannel(t, addr)
+	report := &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Report{Report: &guanlanpb.ReportBatch{
+		Counts: []*guanlanpb.KeyCount{{Key: "item:1", Count: 600}},
+	}}}
+	if err := stream.Send(report); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); err != nil { // 收到推送，说明已经判热
+		t.Fatalf("waiting for the hot key push: %v", err)
+	}
+
+	// 不复用连接：测试结束时不能留下空闲连接的协程。
+	hc := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	fetch := func(path string) string {
+		t.Helper()
+		resp, err := hc.Get("http://" + debugAddr + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status %d, err %v", path, resp.StatusCode, err)
+		}
+		return string(body)
+	}
+	if body := fetch("/debug/hotkeys?app=demo"); !strings.Contains(body, `"key": "item:1"`) {
+		t.Fatalf("/debug/hotkeys = %s, want item:1", body)
+	}
+	if body := fetch("/debug/stats"); !strings.Contains(body, `"sessions": 1`) {
+		t.Fatalf("/debug/stats = %s, want 1 session", body)
+	}
+
+	stop()
+	if err := <-runErr; err != nil {
+		t.Fatalf("run returned %v", err)
+	}
+	if _, err := hc.Get("http://" + debugAddr + "/debug/stats"); err == nil {
+		t.Fatal("debug port still serving after the worker stopped")
 	}
 }
