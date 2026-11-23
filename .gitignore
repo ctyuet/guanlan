@@ -9,6 +9,9 @@
 coverage.out
 *.prof
 
+# 压测器的报告与进程日志：正式数据整理进 docs/benchmark.md
+/bench/results/
+
 # 本地配置与日志
 .env
 *.log

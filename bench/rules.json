@@ -1,0 +1,10 @@
+[
+  {
+    "app": "demo",
+    "prefix": "item:",
+    "window_ms": 1000,
+    "threshold": 30,
+    "hot_ttl_ms": 60000,
+    "value_ttl_ms": 10000
+  }
+]

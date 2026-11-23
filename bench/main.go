@@ -1,0 +1,199 @@
+// Command bench 是观澜的端到端压测器。它从仓库源码编译并启动 Worker 和 demo-server，
+// 按固定速率施加 Zipf 流量，对比开启和关闭观澜时的 Redis 请求量和接口延迟，并测量判热延迟。
+// 结果输出为 markdown，可以原样贴进 docs/benchmark.md，同时保存在 -out 目录下。
+//
+//	go -C bench run . -redis 127.0.0.1:6379
+//
+// bench 是单独的 Go 模块，所以在仓库根目录用 go -C bench 运行。
+//
+// 场景（-scenario）：
+//
+//	compare  开关观澜的对照：每组用新进程，先清理 demo-server 在 Redis 里的数据（只删 guanlan-demo:item:*），
+//	         预热 -warmup，再统计 -duration；共 -runs 轮，每轮开、关各一组，轮与轮之间交换先后
+//	detect   判热延迟：在后台流量之上，挑冷门 id 突然以 -burst-rate 访问，测到 SDK 收到推送的耗时，重复 -detect-runs 次
+//	all      两者都跑（默认，按默认参数约 11 分钟）
+//
+// Redis 请求量取自 INFO stats 的 total_commands_processed，其他客户端的命令也会被算进去。
+// 所以测量期间不要用别的程序访问这个 Redis；每组开始前会观察 2 秒，发现别的命令就中止。
+// 报告里不写 Redis 的地址。
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type config struct {
+	redisAddr    string
+	scenario     string
+	repo         string
+	rulesPath    string
+	outDir       string
+	rate         float64
+	ids          int
+	zipfS        float64
+	seed         int64
+	warmup       time.Duration
+	duration     time.Duration
+	runs         int
+	conc         int
+	dbDelay      time.Duration
+	capacity     int
+	detectRuns   int
+	burstRate    float64
+	detectBgRate float64
+	workerPort   int
+	demoPort     int
+}
+
+func parseFlags(args []string) (config, error) {
+	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
+	var c config
+	fs.StringVar(&c.redisAddr, "redis", "127.0.0.1:6379", "Redis 地址（不会写进报告）")
+	fs.StringVar(&c.scenario, "scenario", "all", "compare、detect 或 all")
+	fs.StringVar(&c.repo, "repo", "..", "仓库根目录，用来编译 Worker 和 demo-server")
+	fs.StringVar(&c.rulesPath, "rules", "rules.json", "Worker 的规则文件")
+	fs.StringVar(&c.outDir, "out", "results", "保存报告和进程日志的目录")
+	fs.Float64Var(&c.rate, "rate", 3000, "对照实验的请求速率（次/秒）")
+	fs.IntVar(&c.ids, "ids", 10_000, "id 的个数，也是 demo-server 预置的商品数")
+	fs.Float64Var(&c.zipfS, "zipf-s", 1.1, "Zipf 分布的参数 s，必须大于 1")
+	fs.Int64Var(&c.seed, "seed", 1, "随机种子，同一个种子产生同一个请求序列")
+	fs.DurationVar(&c.warmup, "warmup", 30*time.Second, "每组的预热时长，不计入统计")
+	fs.DurationVar(&c.duration, "duration", 60*time.Second, "每组的统计时长")
+	fs.IntVar(&c.runs, "runs", 3, "对照实验的轮数")
+	fs.IntVar(&c.conc, "conc", 64, "压测器的最大并发请求数")
+	fs.DurationVar(&c.dbDelay, "db-delay", 5*time.Millisecond, "demo-server 模拟 DB 的查询延迟")
+	fs.IntVar(&c.capacity, "capacity", 10_000, "观澜本地缓存的条目数上限")
+	fs.IntVar(&c.detectRuns, "detect-runs", 20, "判热延迟的测量次数，每次用一个不同的 id")
+	fs.Float64Var(&c.burstRate, "burst-rate", 5000, "判热延迟场景里突发访问的速率（次/秒）")
+	fs.Float64Var(&c.detectBgRate, "detect-bg-rate", 3000, "判热延迟场景的后台 Zipf 流量（次/秒），0 表示不加")
+	fs.IntVar(&c.workerPort, "worker-port", 17700, "Worker 的 gRPC 端口，调试端口用下一个")
+	fs.IntVar(&c.demoPort, "demo-port", 18080, "demo-server 的业务端口，调试端口用下一个")
+	if err := fs.Parse(args); err != nil {
+		return config{}, err
+	}
+	switch {
+	case c.scenario != "all" && c.scenario != "compare" && c.scenario != "detect":
+		return config{}, fmt.Errorf("-scenario must be all, compare or detect, got %q", c.scenario)
+	case c.zipfS <= 1:
+		return config{}, errors.New("-zipf-s must be greater than 1")
+	case c.rate <= 0 || c.ids <= 1 || c.runs <= 0 || c.conc <= 0 || c.detectRuns <= 0 || c.burstRate <= 0:
+		return config{}, errors.New("-rate, -ids, -runs, -conc, -detect-runs and -burst-rate must be positive")
+	case c.detectRuns > c.ids/2:
+		return config{}, errors.New("-detect-runs must be at most half of -ids")
+	}
+	var err error
+	if c.repo, err = filepath.Abs(c.repo); err != nil {
+		return config{}, err
+	}
+	if c.rulesPath, err = filepath.Abs(c.rulesPath); err != nil {
+		return config{}, err
+	}
+	return c, nil
+}
+
+func main() {
+	cfg, err := parseFlags(os.Args[1:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, cfg config) error {
+	progress := func(msg string) { fmt.Fprintf(os.Stderr, "[%s] %s\n", time.Now().Format("15:04:05"), msg) }
+
+	r, err := loadRule(cfg.rulesPath)
+	if err != nil {
+		return err
+	}
+	stamp := time.Now().Format("20060102-150405")
+	commit := gitCommit(cfg.repo)
+	logDir := filepath.Join(cfg.outDir, stamp+"-logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return err
+	}
+	binDir, err := os.MkdirTemp("", "guanlan-bench-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(binDir)
+
+	progress("building worker and demo-server")
+	bins, err := buildBinaries(ctx, cfg.repo, binDir)
+	if err != nil {
+		return err
+	}
+	probe := newRedisProbe(cfg.redisAddr)
+	defer probe.close()
+	version, err := probe.version(ctx)
+	if err != nil {
+		return fmt.Errorf("redis: %w", err)
+	}
+	rtt50, rtt99, err := probe.pingRTT(ctx, 500)
+	if err != nil {
+		return err
+	}
+	e := &env{cfg: cfg, bins: bins, probe: probe, rule: r, logDir: logDir, debug: &http.Client{Timeout: 5 * time.Second}}
+
+	var b strings.Builder
+	writeHeader(&b, cfg, r, commit, version, rtt50, rtt99)
+	var runErr error
+	if cfg.scenario != "detect" {
+		groups, err := e.runCompare(ctx, progress)
+		if len(groups) > 0 {
+			writeCompare(&b, groups)
+		}
+		runErr = err
+	}
+	if runErr == nil && cfg.scenario != "compare" {
+		res, err := e.runDetect(ctx, progress)
+		if len(res.lat) > 0 || res.timeouts > 0 {
+			writeDetect(&b, res, cfg)
+		}
+		runErr = err
+	}
+	if runErr != nil {
+		fmt.Fprintf(&b, "**压测中止：** %v\n", runErr)
+	}
+
+	report := b.String()
+	fmt.Print(report)
+	path := filepath.Join(cfg.outDir, stamp+"-"+commit+".md")
+	if err := os.WriteFile(path, []byte(report), 0o644); err != nil {
+		return err
+	}
+	progress("report saved to " + path)
+	return runErr
+}
+
+func writeHeader(b *strings.Builder, cfg config, r rule, commit, redisVersion string, rtt50, rtt99 int64) {
+	hot, share := zipfHotSet(cfg.ids, cfg.zipfS, cfg.rate, r)
+	fmt.Fprintf(b, "## 端到端压测 %s\n\n", time.Now().Format("2006-01-02"))
+	fmt.Fprintf(b, "- commit：`%s`；%s/%s，%d 个逻辑 CPU，%s；计时：%s\n", commit, runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), clockSource)
+	fmt.Fprintf(b, "- Redis %s，在虚拟机里；压测机到 Redis 的往返（PING 500 次）P50 %s ms，P99 %s ms\n", redisVersion, ms(rtt50), ms(rtt99))
+	fmt.Fprintf(b, "- 流量：%d 个 id，Zipf s=%g，固定 %.0f 次/秒（开环），随机种子 %d；压测器最大并发 %d\n", cfg.ids, cfg.zipfS, cfg.rate, cfg.seed, cfg.conc)
+	fmt.Fprintf(b, "- 对照：每组预热 %s、统计 %s，%d 轮，每轮开关各一组、交替先后；每组用新进程，开始前清空演示数据\n", cfg.warmup, cfg.duration, cfg.runs)
+	fmt.Fprintf(b, "- 规则：窗口 %d ms，阈值 %d 次（总流量的 %.1f%%），hot_ttl %d s，value_ttl %d s；模拟 DB 延迟 %s；本地缓存容量 %d\n",
+		r.WindowMs, r.Threshold, float64(r.Threshold)/(cfg.rate*float64(r.WindowMs)/1000)*100, r.HotTTLMs/1000, r.ValueTTLMs/1000, cfg.dbDelay, cfg.capacity)
+	fmt.Fprintf(b, "- 按 Zipf 公式，一个窗口内期望访问次数达到阈值的 id 有 %d 个，占总流量 %.1f%%：开启观澜后 Redis 请求量的下降比例应该接近这个值\n\n", hot, share*100)
+}

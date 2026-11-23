@@ -34,9 +34,9 @@ PROTOC_GEN_GO_GRPC := $(BIN_DIR)/protoc-gen-go-grpc$(GOEXE)
 PROTO_DIR   := api/proto
 PROTO_FILES := $(wildcard $(PROTO_DIR)/*.proto)
 
-# 示例程序在 examples/ 下自成一个模块（有自己的 go.mod），SDK 的 go.mod 里不会出现它们的依赖。
-# 根目录的 ./... 不包含嵌套模块，所以 test 和 vet 要对它单独跑一遍（go -C 需要 Go 1.21+）。
-EXAMPLES_DIR := examples
+# 示例程序（examples/）和压测器（bench/）各自是单独的模块，有自己的 go.mod，SDK 的 go.mod 里不会出现它们的依赖。
+# 根目录的 ./... 不包含嵌套模块，所以 test 和 vet 要对它们逐个再跑一遍（go -C 需要 Go 1.21+）。
+SUBMODULES := examples bench
 
 .DEFAULT_GOAL := help
 .PHONY: help tools proto test vet bench clean
@@ -45,8 +45,8 @@ help:
 	@echo "Targets:"
 	@echo "  make tools   install pinned protoc plugins into ./$(BIN_DIR)"
 	@echo "  make proto   generate Go code from $(PROTO_DIR)/*.proto (needs protoc in PATH)"
-	@echo "  make test    go test -race for the SDK and $(EXAMPLES_DIR)/ (needs gcc, see top of Makefile)"
-	@echo "  make vet     go vet for the SDK and $(EXAMPLES_DIR)/"
+	@echo "  make test    go test -race for the SDK and $(SUBMODULES) (needs gcc, see top of Makefile)"
+	@echo "  make vet     go vet for the SDK and $(SUBMODULES)"
 	@echo "  make bench   run all benchmarks with -benchmem"
 	@echo "  make clean   remove ./$(BIN_DIR) and coverage output"
 
@@ -79,11 +79,11 @@ proto: tools
 test:
 	@command -v "$$(go env CC)" >/dev/null 2>&1 || { echo "C compiler '$$(go env CC)' not found: go test -race needs cgo."; echo "On Windows install MinGW-w64 gcc and add it to PATH (see top of Makefile)."; exit 1; }
 	CGO_ENABLED=1 go test -race ./...
-	CGO_ENABLED=1 go -C $(EXAMPLES_DIR) test -race ./...
+	@for m in $(SUBMODULES); do echo "CGO_ENABLED=1 go -C $$m test -race ./..."; CGO_ENABLED=1 go -C $$m test -race ./... || exit 1; done
 
 vet:
 	go vet ./...
-	go -C $(EXAMPLES_DIR) vet ./...
+	@for m in $(SUBMODULES); do echo "go -C $$m vet ./..."; go -C $$m vet ./... || exit 1; done
 
 bench:
 	go test -run '^$$' -bench . -benchmem ./...
