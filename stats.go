@@ -9,25 +9,25 @@ import (
 // 各字段分别读取，彼此之间不保证是同一时刻的值。
 type Stats struct {
 	// 上报
-	ReportBatches   uint64 // 交给连接发送的上报批次数
-	ReportedKeys    uint64 // 这些批次里的 key 数，同一个 key 每个上报周期只算一次
-	DroppedKeys     uint64 // 没有可用 Worker，或与归属 Worker 断开而没有上报的 key 数
-	DroppedMessages uint64 // 因连接断开或发送队列满而丢弃的消息数（目前都是上报批次），只统计当前的连接
-	OversizeKeys    uint64 // 超过 MaxKeyLen、没有上报的 key 数
+	ReportBatches   uint64 `json:"report_batches"`   // 交给连接发送的上报批次数
+	ReportedKeys    uint64 `json:"reported_keys"`    // 这些批次里的 key 数，同一个 key 每个上报周期只算一次
+	DroppedKeys     uint64 `json:"dropped_keys"`     // 没有可用 Worker，或与归属 Worker 断开而没有上报的 key 数
+	DroppedMessages uint64 `json:"dropped_messages"` // 因连接断开或发送队列满而丢弃的消息数（目前都是上报批次），只统计当前的连接
+	OversizeKeys    uint64 `json:"oversize_keys"`    // 超过 MaxKeyLen、没有上报的 key 数
 
 	// 热 key
-	HotKeys int // 热 key 集合的条目数，包括已经到期、还没被后台协程清理的
+	HotKeys int `json:"hot_keys"` // 热 key 集合的条目数，包括已经到期、还没被后台协程清理的
 
 	// 本地缓存，所有 Cache 合计
-	Gets        uint64 // GetOrLoad 调用次数
-	LocalHits   uint64 // 热 key 命中本地
-	LocalMisses uint64 // 热 key 本地没有，经 singleflight 回源
-	Loads       uint64 // 实际调用回源函数的次数：非热 key 的直接回源，加上 singleflight 合并后的回源
-	LoadErrors  uint64 // 回源返回错误的次数
-	Entries     int    // 当前本地条目数
-	Evictions   uint64 // 缓存满时按热度淘汰的条目数
-	Rejections  uint64 // 缓存满、新 key 热度不够而拒绝写入的次数
-	Expired     uint64 // 因过期删除的条目数：值到期，或者 key 不再是热 key
+	Gets        uint64 `json:"gets"`         // GetOrLoad 调用次数
+	LocalHits   uint64 `json:"local_hits"`   // 热 key 命中本地
+	LocalMisses uint64 `json:"local_misses"` // 热 key 本地没有，经 singleflight 回源
+	Loads       uint64 `json:"loads"`        // 实际调用回源函数的次数：非热 key 的直接回源，加上 singleflight 合并后的回源
+	LoadErrors  uint64 `json:"load_errors"`  // 回源返回错误的次数
+	Entries     int    `json:"entries"`      // 当前本地条目数
+	Evictions   uint64 `json:"evictions"`    // 缓存满时按热度淘汰的条目数
+	Rejections  uint64 `json:"rejections"`   // 缓存满、新 key 热度不够而拒绝写入的次数
+	Expired     uint64 `json:"expired"`      // 因过期删除的条目数：值到期，或者 key 不再是热 key
 }
 
 // EventType 是 SDK 事件的类型。
@@ -43,6 +43,20 @@ const (
 	// EventEvict：收到 Worker 的失效通知，本地值已删除。
 	EventEvict
 )
+
+// MarshalText 让 EventType 在 JSON 里输出为 "hot"、"renew" 这样的名字。
+func (t EventType) MarshalText() ([]byte, error) { return []byte(t.String()), nil }
+
+// UnmarshalText 是 MarshalText 的逆操作，例如压测工具解析演示服务的 /debug/events 时使用。
+func (t *EventType) UnmarshalText(b []byte) error {
+	for _, c := range []EventType{EventHot, EventRenew, EventExpire, EventEvict} {
+		if string(b) == c.String() {
+			*t = c
+			return nil
+		}
+	}
+	return fmt.Errorf("guanlan: unknown event type %q", b)
+}
 
 func (t EventType) String() string {
 	switch t {
@@ -60,9 +74,9 @@ func (t EventType) String() string {
 
 // Event 是 WithEventHook 收到的事件。
 type Event struct {
-	Type EventType
-	Key  string
+	Type EventType `json:"type"`
+	Key  string    `json:"key"`
 	// Time 是事件发生的时刻。EventExpire 是热 key 的到期时刻，后台协程发现它时可能已经过去了最多一个清理周期；
 	// 其他类型是 SDK 收到推送的时刻。
-	Time time.Time
+	Time time.Time `json:"time"`
 }
