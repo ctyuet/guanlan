@@ -1,6 +1,6 @@
 // Package guanlan 是观澜（Guanlan）的 Go SDK：上报访问计数、接收热 key 推送、管理热 key 的本地缓存。
 //
-// 一个进程通常只需要一个 Client。
+// 一个进程通常只需要一个 Client；每种需要缓存的数据各建一个 Cache，共用这个 Client。
 package guanlan
 
 import (
@@ -33,20 +33,36 @@ type Client struct {
 	logger     *slog.Logger
 	discovery  registry.Discovery
 
-	counter      *counter
-	hot          *hotSet
-	ring         atomic.Pointer[hashring.Ring]
-	oversizeKeys atomic.Uint64 // 超过 MaxKeyLen、没有上报的 key 数
-	droppedKeys  atomic.Uint64 // 没有可用 Worker 或与归属 Worker 断开而丢弃的 key 数
+	counter *counter
+	hot     *hotSet
+	ring    atomic.Pointer[hashring.Ring]
+	// cycle 是已经结束的上报周期数，只由上报协程推进，用来判断热 key 条目里记的热度是否过时（heatAt）。
+	cycle  atomic.Uint32
+	caches atomic.Pointer[[]localCache] // 写时复制，收推送和清理时无锁读取
+
+	reportBatches atomic.Uint64
+	reportedKeys  atomic.Uint64
+	oversizeKeys  atomic.Uint64 // 超过 MaxKeyLen、没有上报的 key 数
+	droppedKeys   atomic.Uint64 // 没有可用 Worker 或与归属 Worker 断开而丢弃的 key 数
 
 	cancel       context.CancelFunc // 停止跟随 Discovery，并关闭所有连接
 	done         chan struct{}
-	reportCancel context.CancelFunc
+	reportCancel context.CancelFunc // 停止上报和过期清理
 	reportDone   chan struct{}
+	cleanDone    chan struct{}
 	closeOnce    sync.Once
 
-	mu    sync.Mutex
-	conns map[string]*workerConn // 按 Worker 地址
+	mu       sync.Mutex
+	conns    map[string]*workerConn // 按 Worker 地址
+	cachesMu sync.Mutex             // 串行化 caches 的写入
+}
+
+// localCache 是 Client 对各个 Cache[V] 的统一视图：收到失效通知、清理过期条目、汇总计数时使用。
+type localCache interface {
+	owns(key string) bool
+	invalidateKey(key string)
+	purge(now time.Time)
+	addStats(st *Stats)
 }
 
 // NewClient 创建 Client 并在后台连接 Worker。连接是异步建立的，Worker 暂时不可用不会导致失败。
@@ -77,11 +93,13 @@ func NewClient(opts ...Option) (*Client, error) {
 		done:         make(chan struct{}),
 		reportCancel: reportCancel,
 		reportDone:   make(chan struct{}),
+		cleanDone:    make(chan struct{}),
 		conns:        make(map[string]*workerConn),
 	}
 	c.ring.Store(hashring.New(nil, 0))
 	go c.watchWorkers(ctx)
 	go c.reportLoop(reportCtx)
+	go c.cleanLoop(reportCtx)
 	return c, nil
 }
 
@@ -116,6 +134,7 @@ func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.reportCancel()
 		<-c.reportDone
+		<-c.cleanDone
 		c.flush() // 最后一批：在关闭连接之前放进发送队列
 		c.cancel()
 		<-c.done
@@ -138,9 +157,14 @@ func (c *Client) reportLoop(ctx context.Context) {
 	}
 }
 
-// flush 换下当前周期的计数表，按哈希环分组、拆批，交给各 Worker 的连接发送。
+// flush 换下当前周期的计数表，把热 key 的访问次数记进热 key 集合，再按哈希环分组、拆批，交给各 Worker 的连接发送。
 func (c *Client) flush() {
 	tables := c.counter.swap()
+	cycle := c.cycle.Load() + 1 // 刚结束的这个周期的编号
+	if c.hot.len() > 0 {
+		c.hot.recordHeat(tables, cycle)
+	}
+	c.cycle.Store(cycle) // 热度写完再推进，见 heatAt
 	if len(tables) == 0 {
 		return
 	}
@@ -155,7 +179,10 @@ func (c *Client) flush() {
 			msg := &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Report{Report: &guanlanpb.ReportBatch{Counts: b}}}
 			if wc == nil || !wc.send(msg) {
 				c.droppedKeys.Add(uint64(len(b)))
+				continue
 			}
+			c.reportBatches.Add(1)
+			c.reportedKeys.Add(uint64(len(b)))
 		}
 	}
 }
@@ -218,18 +245,106 @@ func (c *Client) hello() *guanlanpb.Hello {
 // handleServerMessage 处理 Worker 的推送。判热、续期和新连接的全量下发都是 HotKeyBatch，
 // 一律按收到的 ttl 记入热 key 集合，重复推送就是续期。
 func (c *Client) handleServerMessage(addr string, msg *ServerMessage) {
+	hook := c.opts.eventHook
 	switch body := msg.GetBody().(type) {
 	case *guanlanpb.ServerMessage_Hot:
 		now := time.Now()
 		for _, k := range body.Hot.GetKeys() {
-			c.hot.put(k.GetKey(), msDuration(k.GetTtlMs()), msDuration(k.GetValueTtlMs()), now)
+			fresh := c.hot.put(k.GetKey(), msDuration(k.GetTtlMs()), msDuration(k.GetValueTtlMs()), now)
+			if hook != nil {
+				typ := EventRenew
+				if fresh {
+					typ = EventHot
+				}
+				hook(Event{Type: typ, Key: k.GetKey(), Time: now})
+			}
 		}
 	case *guanlanpb.ServerMessage_Evict:
-		// TODO: 删除本地缓存里的值。
+		now := time.Now()
+		key := body.Evict.GetKey()
+		c.invalidateLocal(key)
+		if hook != nil {
+			hook(Event{Type: EventEvict, Key: key, Time: now})
+		}
 	}
 	if c.opts.onServer != nil {
 		c.opts.onServer(addr, msg)
 	}
+}
+
+// addCache 登记一个 Cache，之后的失效通知、过期清理和 Stats 都会覆盖到它。
+func (c *Client) addCache(lc localCache) {
+	c.cachesMu.Lock()
+	defer c.cachesMu.Unlock()
+	var next []localCache
+	if old := c.caches.Load(); old != nil {
+		next = append(next, *old...)
+	}
+	next = append(next, lc)
+	c.caches.Store(&next)
+}
+
+func (c *Client) localCaches() []localCache {
+	if p := c.caches.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// invalidateLocal 在所有命名空间匹配的 Cache 里删除 key 的本地副本。
+func (c *Client) invalidateLocal(key string) {
+	for _, lc := range c.localCaches() {
+		if lc.owns(key) {
+			lc.invalidateKey(key)
+		}
+	}
+}
+
+// cleanLoop 每个清理周期删除到期的热 key，以及各个 Cache 里过期或已经冷却的值。
+// 只靠读取时的惰性删除会泄漏：冷却之后再也没人读的 key 会一直留在 map 里。
+func (c *Client) cleanLoop(ctx context.Context) {
+	defer close(c.cleanDone)
+	t := time.NewTicker(c.opts.cleanInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			c.clean(now)
+		}
+	}
+}
+
+func (c *Client) clean(now time.Time) {
+	var expired func(string, time.Time)
+	if hook := c.opts.eventHook; hook != nil {
+		expired = func(key string, at time.Time) { hook(Event{Type: EventExpire, Key: key, Time: at}) }
+	}
+	c.hot.purge(now, expired)
+	for _, lc := range c.localCaches() { // 热 key 先清理，冷却的 key 的本地值在这一步一起删掉
+		lc.purge(now)
+	}
+}
+
+// Stats 返回 SDK 计数器的快照，本地缓存部分是所有 Cache 的合计。
+func (c *Client) Stats() Stats {
+	st := Stats{
+		ReportBatches: c.reportBatches.Load(),
+		ReportedKeys:  c.reportedKeys.Load(),
+		DroppedKeys:   c.droppedKeys.Load(),
+		OversizeKeys:  c.oversizeKeys.Load(),
+		HotKeys:       c.hot.len(),
+	}
+	c.mu.Lock()
+	for _, wc := range c.conns {
+		st.DroppedMessages += wc.dropped.Load()
+	}
+	c.mu.Unlock()
+	for _, lc := range c.localCaches() {
+		lc.addStats(&st)
+	}
+	return st
 }
 
 func msDuration(ms uint32) time.Duration { return time.Duration(ms) * time.Millisecond }

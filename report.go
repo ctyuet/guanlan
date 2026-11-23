@@ -20,6 +20,9 @@ const (
 	numCounterShards = 64
 
 	defaultReportInterval = 500 * time.Millisecond
+
+	// defaultCleanInterval 是后台清理到期热 key 和过期本地值的周期。
+	defaultCleanInterval = time.Second
 )
 
 // counterShard 是计数表的一个分片。末尾填充到 64 字节，让相邻分片的锁不落在同一条缓存行上，
@@ -47,11 +50,24 @@ func newCounter() *counter {
 	return c
 }
 
+func (c *counter) shard(key string) *counterShard {
+	return &c.shards[maphash.String(c.seed, key)&(numCounterShards-1)]
+}
+
 func (c *counter) add(key string) {
-	s := &c.shards[maphash.String(c.seed, key)&(numCounterShards-1)]
+	s := c.shard(key)
 	s.mu.Lock()
 	s.m[key]++
 	s.mu.Unlock()
+}
+
+// get 返回 key 在当前周期内已经累计的访问次数。
+func (c *counter) get(key string) uint32 {
+	s := c.shard(key)
+	s.mu.Lock()
+	n := s.m[key]
+	s.mu.Unlock()
+	return n
 }
 
 // swap 把每个非空分片的表换成一张新的空表，返回换下来的旧表。
