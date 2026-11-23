@@ -206,3 +206,56 @@ func TestWriteDetect(t *testing.T) {
 		}
 	}
 }
+
+// TestWriteCompareSkipsInvalid：有丢弃的组标为作废、不计入中位数；某种模式没有有效组时不出汇总。
+func TestWriteCompareSkipsInvalid(t *testing.T) {
+	fast, slow := []int64{1e6, 1e6, 1e6}, []int64{9e6, 9e6, 9e6}
+	off := func(round int, lat []int64, dropped int64) groupResult {
+		return groupResult{round: round, window: time.Second, ok: 3000, lat: lat, redisCmds: 3000, expected: 3000, gets: 3000, dropped: dropped}
+	}
+	on := groupResult{on: true, round: 1, window: time.Second, ok: 3000, lat: fast, redisCmds: 1500, expected: 1500, gets: 3000, local: 1500}
+
+	var b strings.Builder
+	writeCompare(&b, []groupResult{off(1, slow, 706), on, off(2, fast, 0)})
+	out := b.String()
+	for _, want := range []string{
+		"作废：丢弃 706 个请求",
+		"有 1 组作废，汇总只用有效的组",
+		"关闭观澜 1 组，开启观澜 1 组",
+		"| P50 (ms) | 1.000 | 1.000 |", // 作废组的 9ms 没有进入关闭组的中位数
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("report has no %q:\n%s", want, out)
+		}
+	}
+
+	b.Reset()
+	writeCompare(&b, []groupResult{off(1, slow, 5), on})
+	if out := b.String(); !strings.Contains(out, "没有汇总") || strings.Contains(out, "**汇总") {
+		t.Errorf("summary printed although every off group is invalid:\n%s", out)
+	}
+
+	failedOn := on
+	failedOn.failed = 3
+	if why := failedOn.invalid(); why != "失败 3 个请求" {
+		t.Errorf("invalid() = %q", why)
+	}
+}
+
+func TestDirtyFlags(t *testing.T) {
+	for _, tc := range []struct {
+		porcelain   string
+		code, bench bool
+	}{
+		{"", false, false},
+		{" M bench/report.go\n?? bench/new.go\n", false, true},
+		{" M client.go\n", true, false},
+		{" M docs/design.md\n M bench/main.go\n", true, true},
+		{"R  old.go -> bench/new.go\n", false, true},
+	} {
+		code, bench := dirtyFlags(tc.porcelain)
+		if code != tc.code || bench != tc.bench {
+			t.Errorf("dirtyFlags(%q) = %v, %v; want %v, %v", tc.porcelain, code, bench, tc.code, tc.bench)
+		}
+	}
+}

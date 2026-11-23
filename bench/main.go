@@ -127,7 +127,7 @@ func run(ctx context.Context, cfg config) error {
 		return err
 	}
 	stamp := time.Now().Format("20060102-150405")
-	commit := gitCommit(cfg.repo)
+	git := readGit(cfg.repo)
 	logDir := filepath.Join(cfg.outDir, stamp+"-logs")
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return err
@@ -156,7 +156,7 @@ func run(ctx context.Context, cfg config) error {
 	e := &env{cfg: cfg, bins: bins, probe: probe, rule: r, logDir: logDir, debug: &http.Client{Timeout: 5 * time.Second}}
 
 	var b strings.Builder
-	writeHeader(&b, cfg, r, commit, version, rtt50, rtt99)
+	writeHeader(&b, cfg, r, git, version, rtt50, rtt99)
 	var runErr error
 	if cfg.scenario != "detect" {
 		groups, err := e.runCompare(ctx, progress)
@@ -178,7 +178,7 @@ func run(ctx context.Context, cfg config) error {
 
 	report := b.String()
 	fmt.Print(report)
-	path := filepath.Join(cfg.outDir, stamp+"-"+commit+".md")
+	path := filepath.Join(cfg.outDir, stamp+"-"+git.label()+".md")
 	if err := os.WriteFile(path, []byte(report), 0o644); err != nil {
 		return err
 	}
@@ -186,10 +186,17 @@ func run(ctx context.Context, cfg config) error {
 	return runErr
 }
 
-func writeHeader(b *strings.Builder, cfg config, r rule, commit, redisVersion string, rtt50, rtt99 int64) {
+func writeHeader(b *strings.Builder, cfg config, r rule, git gitInfo, redisVersion string, rtt50, rtt99 int64) {
 	hot, share := zipfHotSet(cfg.ids, cfg.zipfS, cfg.rate, r)
+	commit := "`" + git.label() + "`"
+	switch {
+	case git.codeDirty:
+		commit += "（被测代码有未提交的改动）"
+	case git.benchDirty:
+		commit += "（压测器本身有未提交的改动，被测代码就是这个 commit）"
+	}
 	fmt.Fprintf(b, "## 端到端压测 %s\n\n", time.Now().Format("2006-01-02"))
-	fmt.Fprintf(b, "- commit：`%s`；%s/%s，%d 个逻辑 CPU，%s；计时：%s\n", commit, runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), clockSource)
+	fmt.Fprintf(b, "- commit：%s；%s/%s，%d 个逻辑 CPU，%s；计时：%s\n", commit, runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), clockSource)
 	fmt.Fprintf(b, "- Redis %s，在虚拟机里；压测机到 Redis 的往返（PING 500 次）P50 %s ms，P99 %s ms\n", redisVersion, ms(rtt50), ms(rtt99))
 	fmt.Fprintf(b, "- 流量：%d 个 id，Zipf s=%g，固定 %.0f 次/秒（开环），随机种子 %d；压测器最大并发 %d\n", cfg.ids, cfg.zipfS, cfg.rate, cfg.seed, cfg.conc)
 	fmt.Fprintf(b, "- 对照：每组预热 %s、统计 %s，%d 轮，每轮开关各一组、交替先后；每组用新进程，开始前清空演示数据\n", cfg.warmup, cfg.duration, cfg.runs)

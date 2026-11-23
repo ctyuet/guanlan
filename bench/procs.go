@@ -38,17 +38,51 @@ func buildBinaries(ctx context.Context, repo, dir string) (binaries, error) {
 	return b, nil
 }
 
-// gitCommit 返回仓库当前的短 commit；有未提交的改动时加上 -dirty。
-func gitCommit(repo string) string {
+// gitInfo 是仓库的版本信息。codeDirty：被测代码（bench/ 以外）有未提交的改动；
+// benchDirty：压测器自己有未提交的改动，它不影响被测的 Worker 和 demo-server。
+type gitInfo struct {
+	commit                string
+	codeDirty, benchDirty bool
+}
+
+// label 是写进报告文件名的版本：被测代码有未提交的改动时加 -dirty。
+func (g gitInfo) label() string {
+	if g.codeDirty {
+		return g.commit + "-dirty"
+	}
+	return g.commit
+}
+
+func readGit(repo string) gitInfo {
 	out, err := exec.Command("git", "-C", repo, "rev-parse", "--short", "HEAD").Output()
 	if err != nil {
-		return "unknown"
+		return gitInfo{commit: "unknown"}
 	}
-	commit := strings.TrimSpace(string(out))
-	if st, err := exec.Command("git", "-C", repo, "status", "--porcelain").Output(); err == nil && len(st) > 0 {
-		commit += "-dirty"
+	g := gitInfo{commit: strings.TrimSpace(string(out))}
+	if st, err := exec.Command("git", "-C", repo, "status", "--porcelain").Output(); err == nil {
+		g.codeDirty, g.benchDirty = dirtyFlags(string(st))
 	}
-	return commit
+	return g
+}
+
+// dirtyFlags 解析 git status --porcelain 的输出（路径相对仓库根目录），
+// 区分压测器目录和其他文件的改动。
+func dirtyFlags(porcelain string) (code, bench bool) {
+	for _, line := range strings.Split(porcelain, "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		path := line[3:]
+		if _, renamed, ok := strings.Cut(path, " -> "); ok {
+			path = renamed
+		}
+		if strings.HasPrefix(strings.Trim(path, `"`), "bench/") {
+			bench = true
+		} else {
+			code = true
+		}
+	}
+	return code, bench
 }
 
 // proc 是压测期间启动的一个子进程，输出写进日志文件。

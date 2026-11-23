@@ -96,11 +96,11 @@ func change(off, on float64) string {
 	return fmt.Sprintf("%+.1f%%", (on-off)/off*100)
 }
 
-// writeCompare 输出对照实验的每组明细和中位数汇总。
+// writeCompare 输出对照实验的每组明细和中位数汇总。作废的组照常列出明细，但不计入汇总。
 func writeCompare(b *strings.Builder, groups []groupResult) {
 	b.WriteString("### Redis 请求量与接口延迟\n\n")
-	b.WriteString("| 观澜 | 轮次 | 实际速率（次/秒） | Redis 命令/秒 | 每个请求的 Redis 命令 | 热 key 数 | 本地承担 | 热 key 命中率 | P50 (ms) | P90 (ms) | P99 (ms) | 最大 (ms) | 失败 / 丢弃 | 计数核对 |\n")
-	b.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("| 观澜 | 轮次 | 实际速率（次/秒） | Redis 命令/秒 | 每个请求的 Redis 命令 | 热 key 数 | 本地承担 | 热 key 命中率 | P50 (ms) | P90 (ms) | P99 (ms) | 最大 (ms) | 失败 / 丢弃 | 计数核对 | 结论 |\n")
+	b.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, g := range groups {
 		secs := g.window.Seconds()
 		hot, local, hit := "–", "–", "–"
@@ -114,21 +114,42 @@ func writeCompare(b *strings.Builder, groups []groupResult) {
 		if suspicious(diff, g.redisCmds) {
 			check += " ⚠"
 		}
-		fmt.Fprintf(b, "| %s | %d | %.0f | %.0f | %.3f | %s | %s | %s | %s | %s | %s | %s | %d / %d | %s |\n",
+		verdict := "有效"
+		if why := g.invalid(); why != "" {
+			verdict = "作废：" + why
+		}
+		fmt.Fprintf(b, "| %s | %d | %.0f | %.0f | %.3f | %s | %s | %s | %s | %s | %s | %s | %d / %d | %s | %s |\n",
 			modeName(g.on), g.round, float64(g.ok)/secs, float64(g.redisCmds)/secs, float64(g.redisCmds)/float64(g.gets), hot, local, hit,
 			ms(percentile(g.lat, 0.5)), ms(percentile(g.lat, 0.9)), ms(percentile(g.lat, 0.99)), ms(percentile(g.lat, 1)),
-			g.failed, g.dropped, check)
+			g.failed, g.dropped, check, verdict)
 	}
 	b.WriteString("\n计数核对 = Redis 统计的命令数 − 按 demo-server 计数推算的命令数。差值来自新建连接的握手命令（每条连接 3 条），" +
-		"以及两次读取计数之间相差的几毫秒，相对窗口内几万条命令可以忽略。标了 ⚠ 的组差值过大，可能有别的客户端在访问 Redis，数据不能用。\n\n")
+		"以及两次读取计数之间相差的几毫秒，相对窗口内几万条命令可以忽略。标了 ⚠ 的组差值过大，可能有别的客户端在访问 Redis。\n\n" +
+		"一组有失败或丢弃的请求（压测器没跟上设定速率，流量和其他组不同），或者计数核对差值过大，就作废，不计入汇总。\n\n")
 
 	var offs, ons []groupResult
+	rounds, invalid := 0, 0
 	for _, g := range groups {
-		if g.on {
+		rounds = max(rounds, g.round)
+		switch {
+		case g.invalid() != "":
+			invalid++
+		case g.on:
 			ons = append(ons, g)
-		} else {
+		default:
 			offs = append(offs, g)
 		}
+	}
+	if len(offs) == 0 || len(ons) == 0 {
+		b.WriteString("**没有汇总：** 开启或关闭观澜中有一种没有有效的组，请重测。\n\n")
+		return
+	}
+	if invalid > 0 {
+		fmt.Fprintf(b, "**注意：** 有 %d 组作废，汇总只用有效的组。", invalid)
+		if len(offs) < rounds || len(ons) < rounds {
+			fmt.Fprintf(b, "有效组不足 %d 轮，这份数据只能参考，建议重测。", rounds)
+		}
+		b.WriteString("\n\n")
 	}
 	med := func(gs []groupResult, f func(groupResult) float64) float64 {
 		var xs []float64
@@ -149,7 +170,7 @@ func writeCompare(b *strings.Builder, groups []groupResult) {
 		{"P90 (ms)", func(g groupResult) float64 { return float64(percentile(g.lat, 0.9)) / 1e6 }, "%.3f"},
 		{"P99 (ms)", func(g groupResult) float64 { return float64(percentile(g.lat, 0.99)) / 1e6 }, "%.3f"},
 	}
-	fmt.Fprintf(b, "**汇总（%d 轮的中位数）**\n\n| 指标 | 关闭观澜 | 开启观澜 | 变化 |\n|---|---|---|---|\n", len(ons))
+	fmt.Fprintf(b, "**汇总（有效组的中位数：关闭观澜 %d 组，开启观澜 %d 组）**\n\n| 指标 | 关闭观澜 | 开启观澜 | 变化 |\n|---|---|---|---|\n", len(offs), len(ons))
 	for _, m := range metrics {
 		off, on := med(offs, m.f), med(ons, m.f)
 		fmt.Fprintf(b, "| %s | "+m.format+" | "+m.format+" | %s |\n", m.name, off, on, change(off, on))

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -133,6 +134,22 @@ type groupResult struct {
 	local     uint64 // 其中由观澜本地缓存承担的（等于 SDK 的本地命中数）
 	misses    uint64 // 热 key 本地未命中的读取数，包括 singleflight 合并后等待结果的
 	hotKeys   int    // 统计窗口结束时 SDK 的热 key 数
+}
+
+// invalid 返回这组作废的原因，有效时返回空字符串。有失败或丢弃，说明这组实际收到的流量和设定的不同；
+// 计数核对差值过大，说明可能有别的客户端在访问 Redis。
+func (g groupResult) invalid() string {
+	var why []string
+	if g.failed > 0 {
+		why = append(why, fmt.Sprintf("失败 %d 个请求", g.failed))
+	}
+	if g.dropped > 0 {
+		why = append(why, fmt.Sprintf("丢弃 %d 个请求", g.dropped))
+	}
+	if suspicious(g.redisCmds-g.expected, g.redisCmds) {
+		why = append(why, "计数核对差值过大")
+	}
+	return strings.Join(why, "，")
 }
 
 // hitRate 是热 key 的本地命中率：热 key 的读取里，直接由本地缓存返回的比例。
