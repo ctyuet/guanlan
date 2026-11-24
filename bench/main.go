@@ -11,7 +11,9 @@
 //	compare  开关观澜的对照：每组用新进程，先清理 demo-server 在 Redis 里的数据（只删 guanlan-demo:item:*），
 //	         预热 -warmup，再统计 -duration；共 -runs 轮，每轮开、关各一组，轮与轮之间交换先后
 //	detect   判热延迟：在后台流量之上，挑冷门 id 突然以 -burst-rate 访问，测到 SDK 收到推送的耗时，重复 -detect-runs 次
-//	all      两者都跑（默认，按默认参数约 11 分钟）
+//	full     缓存满时的新热点：先用 -full-fillers 个刚过阈值的 key 占满容量为 -full-capacity 的本地缓存，
+//	         再让一个冷门 key 以 -burst-rate 暴涨 -full-surge；对比按热度淘汰和一律拒绝两种做法，各 -full-runs 轮
+//	all      三个都跑（默认，按默认参数约 20 分钟）
 //
 // Redis 请求量取自 INFO stats 的 total_commands_processed，其他客户端的命令也会被算进去。
 // 所以测量期间不要用别的程序访问这个 Redis；每组开始前会观察 2 秒，发现别的命令就中止。
@@ -52,15 +54,23 @@ type config struct {
 	detectRuns   int
 	burstRate    float64
 	detectBgRate float64
-	workerPort   int
-	demoPort     int
+
+	fullRuns       int
+	fullCapacity   int
+	fullFillers    int
+	fullFillerRate float64
+	fullFill       time.Duration
+	fullSurge      time.Duration
+
+	workerPort int
+	demoPort   int
 }
 
 func parseFlags(args []string) (config, error) {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	var c config
 	fs.StringVar(&c.redisAddr, "redis", "127.0.0.1:6379", "Redis 地址（不会写进报告）")
-	fs.StringVar(&c.scenario, "scenario", "all", "compare、detect 或 all")
+	fs.StringVar(&c.scenario, "scenario", "all", "compare、detect、full 或 all")
 	fs.StringVar(&c.repo, "repo", "..", "仓库根目录，用来编译 Worker 和 demo-server")
 	fs.StringVar(&c.rulesPath, "rules", "rules.json", "Worker 的规则文件")
 	fs.StringVar(&c.outDir, "out", "results", "保存报告和进程日志的目录")
@@ -77,20 +87,32 @@ func parseFlags(args []string) (config, error) {
 	fs.IntVar(&c.detectRuns, "detect-runs", 20, "判热延迟的测量次数，每次用一个不同的 id")
 	fs.Float64Var(&c.burstRate, "burst-rate", 5000, "判热延迟场景里突发访问的速率（次/秒）")
 	fs.Float64Var(&c.detectBgRate, "detect-bg-rate", 3000, "判热延迟场景的后台 Zipf 流量（次/秒），0 表示不加")
+	fs.IntVar(&c.fullRuns, "full-runs", 5, "缓存满场景每种做法的轮数")
+	fs.IntVar(&c.fullCapacity, "full-capacity", 50, "缓存满场景里本地缓存的容量")
+	fs.IntVar(&c.fullFillers, "full-fillers", 60, "用来占满缓存的 key 数，要大于容量")
+	fs.Float64Var(&c.fullFillerRate, "full-filler-rate", 40, "每个填充 key 的访问速率（次/秒），要刚好超过判热阈值")
+	fs.DurationVar(&c.fullFill, "full-fill", 20*time.Second, "暴涨前填充缓存的时长（另加 0～value_ttl 的随机抖动）")
+	fs.DurationVar(&c.fullSurge, "full-surge", 15*time.Second, "暴涨持续的时长，要比 value_ttl 长")
 	fs.IntVar(&c.workerPort, "worker-port", 17700, "Worker 的 gRPC 端口，调试端口用下一个")
 	fs.IntVar(&c.demoPort, "demo-port", 18080, "demo-server 的业务端口，调试端口用下一个")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
 	switch {
-	case c.scenario != "all" && c.scenario != "compare" && c.scenario != "detect":
-		return config{}, fmt.Errorf("-scenario must be all, compare or detect, got %q", c.scenario)
+	case c.scenario != "all" && c.scenario != "compare" && c.scenario != "detect" && c.scenario != "full":
+		return config{}, fmt.Errorf("-scenario must be all, compare, detect or full, got %q", c.scenario)
 	case c.zipfS <= 1:
 		return config{}, errors.New("-zipf-s must be greater than 1")
 	case c.rate <= 0 || c.ids <= 1 || c.runs <= 0 || c.conc <= 0 || c.detectRuns <= 0 || c.burstRate <= 0:
 		return config{}, errors.New("-rate, -ids, -runs, -conc, -detect-runs and -burst-rate must be positive")
 	case c.detectRuns > c.ids/2:
 		return config{}, errors.New("-detect-runs must be at most half of -ids")
+	case c.fullRuns <= 0 || c.fullCapacity <= 0 || c.fullFillerRate <= 0 || c.fullSurge <= 0:
+		return config{}, errors.New("-full-runs, -full-capacity, -full-filler-rate and -full-surge must be positive")
+	case c.fullFillers <= c.fullCapacity:
+		return config{}, errors.New("-full-fillers must be larger than -full-capacity, otherwise the cache never fills")
+	case fullFillerBase+c.fullFillers > c.ids*9/10:
+		return config{}, errors.New("-full-fillers is too large for -ids")
 	}
 	var err error
 	if c.repo, err = filepath.Abs(c.repo); err != nil {
@@ -126,6 +148,10 @@ func run(ctx context.Context, cfg config) error {
 	if err != nil {
 		return err
 	}
+	if cfg.includes("full") && cfg.fullFillerRate*float64(r.WindowMs)/1000 < float64(r.Threshold)*1.2 {
+		return fmt.Errorf("-full-filler-rate %.0f/s is too close to the threshold (%d per %d ms): fillers may not stay hot",
+			cfg.fullFillerRate, r.Threshold, r.WindowMs)
+	}
 	stamp := time.Now().Format("20060102-150405")
 	git := readGit(cfg.repo)
 	logDir := filepath.Join(cfg.outDir, stamp+"-logs")
@@ -158,17 +184,24 @@ func run(ctx context.Context, cfg config) error {
 	var b strings.Builder
 	writeHeader(&b, cfg, r, git, version, rtt50, rtt99)
 	var runErr error
-	if cfg.scenario != "detect" {
+	if cfg.includes("compare") {
 		groups, err := e.runCompare(ctx, progress)
 		if len(groups) > 0 {
 			writeCompare(&b, groups)
 		}
 		runErr = err
 	}
-	if runErr == nil && cfg.scenario != "compare" {
+	if runErr == nil && cfg.includes("detect") {
 		res, err := e.runDetect(ctx, progress)
 		if len(res.lat) > 0 || res.timeouts > 0 {
 			writeDetect(&b, res, cfg)
+		}
+		runErr = err
+	}
+	if runErr == nil && cfg.includes("full") {
+		results, err := e.runFull(ctx, progress)
+		if len(results) > 0 {
+			writeFull(&b, results, cfg, r)
 		}
 		runErr = err
 	}
@@ -186,8 +219,11 @@ func run(ctx context.Context, cfg config) error {
 	return runErr
 }
 
+// includes 报告这次是否要跑 scenario 这个场景。
+func (c config) includes(scenario string) bool { return c.scenario == "all" || c.scenario == scenario }
+
+// writeHeader 输出报告开头：版本与环境、规则，以及对照实验的参数（只在跑了对照实验时）。
 func writeHeader(b *strings.Builder, cfg config, r rule, git gitInfo, redisVersion string, rtt50, rtt99 int64) {
-	hot, share := zipfHotSet(cfg.ids, cfg.zipfS, cfg.rate, r)
 	commit := "`" + git.label() + "`"
 	switch {
 	case git.codeDirty:
@@ -198,9 +234,14 @@ func writeHeader(b *strings.Builder, cfg config, r rule, git gitInfo, redisVersi
 	fmt.Fprintf(b, "## 端到端压测 %s\n\n", time.Now().Format("2006-01-02"))
 	fmt.Fprintf(b, "- commit：%s；%s/%s，%d 个逻辑 CPU，%s；计时：%s\n", commit, runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), clockSource)
 	fmt.Fprintf(b, "- Redis %s，在虚拟机里；压测机到 Redis 的往返（PING 500 次）P50 %s ms，P99 %s ms\n", redisVersion, ms(rtt50), ms(rtt99))
-	fmt.Fprintf(b, "- 流量：%d 个 id，Zipf s=%g，固定 %.0f 次/秒（开环），随机种子 %d；压测器最大并发 %d\n", cfg.ids, cfg.zipfS, cfg.rate, cfg.seed, cfg.conc)
-	fmt.Fprintf(b, "- 对照：每组预热 %s、统计 %s，%d 轮，每轮开关各一组、交替先后；每组用新进程，开始前清空演示数据\n", cfg.warmup, cfg.duration, cfg.runs)
-	fmt.Fprintf(b, "- 规则：窗口 %d ms，阈值 %d 次（总流量的 %.1f%%），hot_ttl %d s，value_ttl %d s；模拟 DB 延迟 %s；本地缓存容量 %d\n",
-		r.WindowMs, r.Threshold, float64(r.Threshold)/(cfg.rate*float64(r.WindowMs)/1000)*100, r.HotTTLMs/1000, r.ValueTTLMs/1000, cfg.dbDelay, cfg.capacity)
-	fmt.Fprintf(b, "- 按 Zipf 公式，一个窗口内期望访问次数达到阈值的 id 有 %d 个，占总流量 %.1f%%：开启观澜后 Redis 请求量的下降比例应该接近这个值\n\n", hot, share*100)
+	fmt.Fprintf(b, "- 规则：窗口 %d ms，阈值 %d 次，hot_ttl %d s，value_ttl %d s；模拟 DB 延迟 %s；随机种子 %d\n",
+		r.WindowMs, r.Threshold, r.HotTTLMs/1000, r.ValueTTLMs/1000, cfg.dbDelay, cfg.seed)
+	if cfg.includes("compare") {
+		hot, share := zipfHotSet(cfg.ids, cfg.zipfS, cfg.rate, r)
+		fmt.Fprintf(b, "- 对照实验：%d 个 id，Zipf s=%g，固定 %.0f 次/秒（开环），阈值是总流量的 %.1f%%；压测器最大并发 %d；本地缓存容量 %d\n",
+			cfg.ids, cfg.zipfS, cfg.rate, float64(r.Threshold)/(cfg.rate*float64(r.WindowMs)/1000)*100, cfg.conc, cfg.capacity)
+		fmt.Fprintf(b, "- 每组预热 %s、统计 %s，%d 轮，每轮开关各一组、交替先后；每组用新进程，开始前清空演示数据\n", cfg.warmup, cfg.duration, cfg.runs)
+		fmt.Fprintf(b, "- 按 Zipf 公式，一个窗口内期望访问次数达到阈值的 id 有 %d 个，占总流量 %.1f%%：开启观澜后 Redis 请求量的下降比例应该接近这个值\n", hot, share*100)
+	}
+	b.WriteString("\n")
 }

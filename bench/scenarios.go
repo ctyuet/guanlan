@@ -35,8 +35,9 @@ func modeName(on bool) string {
 }
 
 // startServers 启动一组新的进程：开启观澜时先起 Worker，再起 demo-server。每组都用新进程，
-// 热 key、本地缓存、模拟 DB 都从空白开始。返回的 stop 按相反顺序结束它们。
-func (e *env) startServers(ctx context.Context, on bool, tag string) (stop func(), err error) {
+// 热 key、本地缓存、模拟 DB 都从空白开始。demoArgs 追加到 demo-server 的参数后面，
+// 同名参数以后面的为准。返回的 stop 按相反顺序结束它们。
+func (e *env) startServers(ctx context.Context, on bool, tag string, demoArgs ...string) (stop func(), err error) {
 	var procs []*proc
 	stop = func() {
 		for i := len(procs) - 1; i >= 0; i-- {
@@ -55,10 +56,12 @@ func (e *env) startServers(ctx context.Context, on bool, tag string) (stop func(
 			return nil, err
 		}
 	}
-	d, err := startProc("demo-server", e.bins.demo, filepath.Join(e.logDir, tag+"-demo.log"),
+	args := append([]string{
 		"-addr", e.demoAddr(), "-debug-addr", e.demoDebugAddr(), "-redis", e.cfg.redisAddr,
 		"-guanlan", modeName(on), "-worker", e.workerAddr(), "-items", strconv.Itoa(e.cfg.ids),
-		"-db-delay", e.cfg.dbDelay.String(), "-capacity", strconv.Itoa(e.cfg.capacity))
+		"-db-delay", e.cfg.dbDelay.String(), "-capacity", strconv.Itoa(e.cfg.capacity),
+	}, demoArgs...)
+	d, err := startProc("demo-server", e.bins.demo, filepath.Join(e.logDir, tag+"-demo.log"), args...)
 	if err != nil {
 		stop()
 		return nil, err
@@ -84,6 +87,7 @@ type demoStats struct {
 	} `json:"layers"`
 	SDK *struct {
 		HotKeys     int    `json:"hot_keys"`
+		Entries     int    `json:"entries"`
 		LocalHits   uint64 `json:"local_hits"`
 		LocalMisses uint64 `json:"local_misses"`
 		Evictions   uint64 `json:"evictions"`

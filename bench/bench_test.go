@@ -259,3 +259,51 @@ func TestDirtyFlags(t *testing.T) {
 		}
 	}
 }
+
+// TestWriteFull：缓存满场景的明细、作废标记，以及两种做法的对比汇总。
+func TestWriteFull(t *testing.T) {
+	cfg := config{fullCapacity: 50, fullFillers: 60, fullFillerRate: 40, burstRate: 5000, fullSurge: 15 * time.Second, fullFill: 20 * time.Second, fullRuns: 1}
+	r := rule{WindowMs: 1000, Threshold: 30, ValueTTLMs: 10_000}
+	lat := []int64{2e5, 3e5}
+	results := []fullResult{
+		{evict: true, round: 1, entries: 50, hot: true, stored: true, toHot: 300 * time.Millisecond, toStored: 309 * time.Millisecond,
+			baseRedis: 500, surgeRedis: 520, surgeLat: lat, rejections: 4, evictions: 1},
+		{evict: false, round: 1, entries: 50, hot: true, stored: true, toHot: 250 * time.Millisecond, toStored: 6250 * time.Millisecond,
+			baseRedis: 500, surgeRedis: 1300, surgeLat: lat, rejections: 6000},
+		{evict: false, round: 2, entries: 42, hot: true}, // 缓存没占满：作废
+	}
+	var b strings.Builder
+	writeFull(&b, results, cfg, r)
+	out := b.String()
+	for _, want := range []string{
+		"| 按热度淘汰 | 1 | 50/50 | 300 | 9.0 |",
+		"| 一律拒绝 | 1 | 50/50 | 250 | 6000.0 |",
+		"作废：暴涨前缓存只有 42 条，没占满",
+		"按热度淘汰 1 轮，一律拒绝 1 轮",
+		"| 判热 → 进入本地（中位数，ms） | 9.0 | 6000.0 |",
+		"| 暴涨期间 Redis 命令/秒的增量 | 20 | 800 |",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("full report has no %q:\n%s", want, out)
+		}
+	}
+
+	// 一种做法全部作废时不出汇总；暴涨期间没进入本地时如实写明。
+	b.Reset()
+	writeFull(&b, []fullResult{{evict: true, round: 1, entries: 50, hot: true, toHot: time.Second}}, cfg, r)
+	if out := b.String(); !strings.Contains(out, "未进入（暴涨 15s 内）") || !strings.Contains(out, "没有汇总") {
+		t.Errorf("unexpected report:\n%s", out)
+	}
+}
+
+func TestParseFullFlags(t *testing.T) {
+	if c, err := parseFlags([]string{"-scenario", "full"}); err != nil || !c.includes("full") || c.includes("compare") {
+		t.Fatalf("-scenario full = %+v, %v", c, err)
+	}
+	if c, _ := parseFlags(nil); !c.includes("compare") || !c.includes("detect") || !c.includes("full") {
+		t.Fatal("-scenario all should include every scenario")
+	}
+	if _, err := parseFlags([]string{"-full-capacity", "50", "-full-fillers", "50"}); err == nil {
+		t.Error("accepted as many fillers as the capacity: the cache would never fill")
+	}
+}
