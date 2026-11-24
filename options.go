@@ -65,10 +65,10 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
-// WithEventHook 设置事件回调：判热、续期、到期和收到失效通知时调用，见 EventType。
+// WithEventHook 设置事件回调：判热、续期、到期、收到失效通知和值写入本地缓存时调用，见 EventType。
 //
-// 回调在 SDK 的后台协程里同步执行（收推送的协程、过期清理协程），必须很快返回、不能阻塞，
-// 否则会拖慢推送的接收。需要保存事件时，写进环形缓冲区之类的结构，再由别的协程处理。
+// 回调在 SDK 的协程里同步执行（收推送的协程、过期清理协程、热 key 回源的协程），必须很快返回、不能阻塞，
+// 否则会拖慢推送的接收和回源。需要保存事件时，写进环形缓冲区之类的结构，再由别的协程处理。
 func WithEventHook(f func(Event)) Option {
 	return func(o *options) { o.eventHook = f }
 }

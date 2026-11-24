@@ -263,7 +263,11 @@ func TestInvalidateDuringLoad(t *testing.T) {
 func TestEvictFromWorkerDropsLocalCopy(t *testing.T) {
 	cl := newBareClient()
 	var events []Event
-	cl.opts.eventHook = func(e Event) { events = append(events, e) }
+	cl.opts.eventHook = func(e Event) {
+		if e.Type != EventStore { // 写入本地的事件由 TestStoreEvent 检查
+			events = append(events, e)
+		}
+	}
 	items := NewCache[string](cl, "item")
 	users := NewCache[string](cl, "user")
 	cl.markHot("item:1", time.Minute)
@@ -443,7 +447,11 @@ func TestFlushRecordsHeat(t *testing.T) {
 func TestCleanRemovesCooledKeys(t *testing.T) {
 	cl := newBareClient()
 	var events []Event
-	cl.opts.eventHook = func(e Event) { events = append(events, e) }
+	cl.opts.eventHook = func(e Event) {
+		if e.Type != EventStore { // 写入本地的事件由 TestStoreEvent 检查
+			events = append(events, e)
+		}
+	}
 	c := NewCache[string](cl, "item")
 	now := time.Now()
 	cl.hot.put("item:1", 10*time.Second, time.Minute, now) // 热 key 状态先于本地值到期
@@ -528,4 +536,98 @@ func BenchmarkGetOrLoadHit(b *testing.B) {
 			c.GetOrLoad(ctx, "42", load)
 		}
 	})
+}
+
+// TestWithoutEvictionRejects：一律拒绝时，再热的新 key 也进不来，要等已有条目的值过期腾出位置；被拒绝时没有 EventStore。
+func TestWithoutEvictionRejects(t *testing.T) {
+	cl := newBareClient()
+	var mu sync.Mutex
+	stores := map[string]int{}
+	cl.opts.eventHook = func(e Event) {
+		if e.Type == EventStore {
+			mu.Lock()
+			stores[e.Key]++
+			mu.Unlock()
+		}
+	}
+	c := NewCache[string](cl, "item", WithCapacity(3), WithoutEviction())
+	fill(t, cl, c, 30*time.Millisecond, "a", "b", "c")
+	setHeat(cl, map[string]uint32{"item:a": 1, "item:b": 1, "item:c": 1})
+
+	cl.markHot("item:flash", time.Minute)
+	for range 1000 {
+		cl.Report("item:flash") // 按热度早该替换掉别人
+	}
+	fill(t, cl, c, time.Minute, "flash")
+	if st := cl.Stats(); st.Rejections != 1 || st.Evictions != 0 || st.Entries != 3 {
+		t.Fatalf("stats = %+v, want the newcomer rejected without eviction", st)
+	}
+	mu.Lock()
+	if stores["item:flash"] != 0 || stores["item:a"] != 1 {
+		t.Fatalf("store events = %v, want one per filler and none for the rejected key", stores)
+	}
+	mu.Unlock()
+
+	time.Sleep(40 * time.Millisecond) // a、b、c 的值过期
+	fill(t, cl, c, time.Minute, "flash")
+	if st := cl.Stats(); st.Evictions != 0 || st.Expired != 3 || st.Entries != 1 {
+		t.Fatalf("stats = %+v, want flash admitted after the expired values were purged", st)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if stores["item:flash"] != 1 {
+		t.Fatalf("store events for flash = %d, want 1", stores["item:flash"])
+	}
+}
+
+// TestStoreEvent：回源后写入本地发出 EventStore；命中本地不发；值到期后重新写入再发一次。
+func TestStoreEvent(t *testing.T) {
+	cl := newBareClient()
+	var mu sync.Mutex
+	var events []Event
+	cl.opts.eventHook = func(e Event) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}
+	c := NewCache[string](cl, "item")
+	cl.markHot("item:1", 20*time.Millisecond)
+	var loads atomic.Int64
+	mustGet(t, c, "1", countingLoad(&loads))
+	mustGet(t, c, "1", countingLoad(&loads)) // 命中本地
+	time.Sleep(30 * time.Millisecond)
+	mustGet(t, c, "1", countingLoad(&loads)) // 值到期，重新写入
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 2 || events[0].Type != EventStore || events[0].Key != "item:1" || events[1].Type != EventStore {
+		t.Fatalf("events = %v, want two store events for item:1", events)
+	}
+	if loads.Load() != 2 {
+		t.Fatalf("loads = %d, want 2", loads.Load())
+	}
+}
+
+// TestNewlyHotEntriesNotEvicted：一批 key 同时变热、缓存装不下时，还没记录过热度的条目热度未知，
+// 不能当作 0 互相淘汰；热度记下来之后，按热度比较照常进行。
+func TestNewlyHotEntriesNotEvicted(t *testing.T) {
+	cl := newBareClient()
+	c := NewCache[string](cl, "item", WithCapacity(3))
+	fill(t, cl, c, time.Minute, "a", "b", "c") // 刚变热，还没经过一次上报，热度未知
+
+	cl.markHot("item:d", time.Minute)
+	for range 5 {
+		cl.Report("item:d")
+	}
+	fill(t, cl, c, time.Minute, "d")
+	if st := cl.Stats(); st.Evictions != 0 || st.Rejections != 1 {
+		t.Fatalf("stats = %+v, want d rejected instead of evicting an entry whose heat is unknown", st)
+	}
+
+	// 一个周期之后热度记下来了：a 只有 1 次，d 有 10 次，可以替换。
+	setHeat(cl, map[string]uint32{"item:a": 1, "item:b": 20, "item:c": 20, "item:d": 10})
+	fill(t, cl, c, time.Minute, "d")
+	if st := cl.Stats(); st.Evictions != 1 {
+		t.Fatalf("stats = %+v, want d to evict a once heat is known", st)
+	}
 }

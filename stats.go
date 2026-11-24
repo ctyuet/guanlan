@@ -42,6 +42,9 @@ const (
 	EventExpire
 	// EventEvict：收到 Worker 的失效通知，本地值已删除。
 	EventEvict
+	// EventStore：热 key 的值写入了本地缓存：回源后第一次写入，或者值到期、被淘汰之后重新写入。
+	// 覆盖已有的值不算。缓存满、写入被拒绝时没有这个事件。
+	EventStore
 )
 
 // MarshalText 让 EventType 在 JSON 里输出为 "hot"、"renew" 这样的名字。
@@ -49,7 +52,7 @@ func (t EventType) MarshalText() ([]byte, error) { return []byte(t.String()), ni
 
 // UnmarshalText 是 MarshalText 的逆操作，例如压测工具解析演示服务的 /debug/events 时使用。
 func (t *EventType) UnmarshalText(b []byte) error {
-	for _, c := range []EventType{EventHot, EventRenew, EventExpire, EventEvict} {
+	for _, c := range []EventType{EventHot, EventRenew, EventExpire, EventEvict, EventStore} {
 		if string(b) == c.String() {
 			*t = c
 			return nil
@@ -68,6 +71,8 @@ func (t EventType) String() string {
 		return "expire"
 	case EventEvict:
 		return "evict"
+	case EventStore:
+		return "store"
 	}
 	return fmt.Sprintf("EventType(%d)", t)
 }

@@ -40,6 +40,7 @@ type CacheOption func(*cacheOptions)
 type cacheOptions struct {
 	capacity    int
 	loadTimeout time.Duration
+	noEviction  bool
 }
 
 // WithCapacity 设置本地条目数上限，默认 DefaultCapacity。小于等于 0 时使用默认值。
@@ -55,6 +56,15 @@ func WithLoadTimeout(d time.Duration) CacheOption {
 	return func(o *cacheOptions) { o.loadTimeout = d }
 }
 
+// WithoutEviction 让缓存满时一律拒绝新 key，不按热度淘汰已有条目。
+//
+// 默认的做法（按热度采样淘汰，design.md 4.5 节）能让突然暴涨的 key 几毫秒内进入本地缓存；一律拒绝时，
+// 新 key 要等已有条目的值过期、腾出位置才能进来，最多要等一个 value_ttl，这段时间它的流量全部回源。
+// 这个选项主要用来对比两种做法，一般不需要设置。
+func WithoutEviction() CacheOption {
+	return func(o *cacheOptions) { o.noEviction = true }
+}
+
 // Cache 是带类型的本地缓存视图，只缓存热 key。一个 Client 可以创建多个 Cache，共用连接和上报通道。
 //
 // 命名空间作为前缀拼到 key 上：NewCache[Item](client, "item") 的 GetOrLoad(ctx, "42", …)
@@ -67,6 +77,7 @@ type Cache[V any] struct {
 	prefix      string
 	capacity    int64
 	loadTimeout time.Duration
+	noEviction  bool
 
 	seed   maphash.Seed
 	mask   uint64
@@ -122,6 +133,7 @@ func NewCache[V any](client *Client, namespace string, opts ...CacheOption) *Cac
 		prefix:      prefix,
 		capacity:    int64(o.capacity),
 		loadTimeout: o.loadTimeout,
+		noEviction:  o.noEviction,
 		seed:        maphash.MakeSeed(),
 		mask:        uint64(n - 1),
 		shards:      make([]cacheShard[V], n),
@@ -236,33 +248,43 @@ func (c *Cache[V]) call(ctx context.Context, load func(context.Context) (V, erro
 }
 
 // store 把回源结果写入本地。key 已经不是热 key，或者回源期间分片有过失效（epoch 变了）时放弃。
-//
-// 缓存满时先删掉目标分片里过期的值；仍然没有空位，就按热度抽样淘汰（evictLocked），淘汰不了就拒绝写入。
+// 新增了条目时发出 EventStore；事件钩子在分片锁外调用，慢的钩子不会卡住这个分片。
 func (c *Cache[V]) store(s *cacheShard[V], key string, v V, epoch uint64) {
 	now := time.Now()
 	valueTTL, hot := c.client.hot.get(key, now) // 用这个 key 最近一次推送带来的 value_ttl
 	if !hot || valueTTL <= 0 {
 		return
 	}
-	e := cacheEntry[V]{v: v, expiresAt: now.Add(valueTTL)}
+	if c.insert(s, key, cacheEntry[V]{v: v, expiresAt: now.Add(valueTTL)}, epoch, now) {
+		if hook := c.client.opts.eventHook; hook != nil {
+			hook(Event{Type: EventStore, Key: key, Time: now})
+		}
+	}
+}
 
+// insert 在分片锁内写入，返回是否新增了一个条目；覆盖已有的值、放弃或拒绝写入时返回 false。
+//
+// 缓存满时先删掉目标分片里过期的值；仍然没有空位，就按热度抽样淘汰（evictLocked），淘汰不了就拒绝写入。
+// 设置了 WithoutEviction 时不淘汰，直接拒绝。
+func (c *Cache[V]) insert(s *cacheShard[V], key string, e cacheEntry[V], epoch uint64, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.epoch != epoch {
-		return
+		return false
 	}
 	if _, ok := s.m[key]; ok {
 		s.m[key] = e
-		return
+		return false
 	}
 	if !c.reserve() {
 		c.purgeExpiredLocked(s, now)
-		if !c.reserve() && !c.evictLocked(s, key, now) {
+		if !c.reserve() && (c.noEviction || !c.evictLocked(s, key, now)) {
 			c.rejections.Add(1)
-			return
+			return false
 		}
 	}
 	s.m[key] = e
+	return true
 }
 
 // reserve 在不超过容量的前提下占一个条目名额。
@@ -283,20 +305,24 @@ func (c *Cache[V]) reserve() bool {
 //
 // 新 key 的热度取上一周期次数和当前周期实时次数中较大的一个。当前周期刚开始时实时次数只会偏小，
 // 所以这个比较只会偏保守；真正暴涨的 key 不用等周期结束就能超过淘汰对象。
+//
+// 刚变热、还没记录过热度的条目不参与淘汰（hotSet.heatOf）：它的热度未知，不是 0。
+// 抽到的条目全是这种时不淘汰，最多等一个上报周期，热度记下来之后再比较。
 func (c *Cache[V]) evictLocked(s *cacheShard[V], key string, now time.Time) bool {
 	cl := c.client
 	cur := cl.cycle.Load()
-	victim, victimHeat, sampled := "", uint64(math.MaxUint64), 0
+	victim, victimHeat, found, sampled := "", uint64(math.MaxUint64), false, 0
 	for k := range s.m { // map 的遍历起点是随机的，取前几个就是随机抽样
-		if h := uint64(cl.hot.heat(k, now, cur)); h < victimHeat {
-			victim, victimHeat = k, h
+		if h, known := cl.hot.heatOf(k, now, cur); known && uint64(h) < victimHeat {
+			victim, victimHeat, found = k, uint64(h), true
 		}
 		if sampled++; sampled == evictionSamples {
 			break
 		}
 	}
-	if sampled == 0 {
-		return false // 目标分片为空：容量按分片数选过，几乎不会发生，拒绝写入即可
+	if !found {
+		// 目标分片为空（容量按分片数选过，几乎不会发生），或者抽到的条目热度都还未知：拒绝写入。
+		return false
 	}
 	heat := uint64(max(cl.hot.heat(key, now, cur), cl.counter.get(key)))
 	if heat == 0 || heat < evictionFactor*victimHeat {

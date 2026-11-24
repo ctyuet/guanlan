@@ -101,14 +101,26 @@ func (h *hotSet) contains(key string, now time.Time) bool {
 // heat 返回 key 上一周期的访问次数（cur 的含义见 heatAt）。key 在 now 时刻不是热 key 时返回 0：
 // 已经冷却的 key 应该最先被淘汰。
 func (h *hotSet) heat(key string, now time.Time, cur uint32) uint32 {
+	n, _ := h.heatOf(key, now, cur)
+	return n
+}
+
+// heatOf 和 heat 相同，另外报告这个次数是否已知。key 刚变热、上报协程还没记录过它的热度时，
+// 次数未知（known 为 false）：这时按 0 算，同一批刚变热的 key 会在缓存满时互相淘汰、反复回源，
+// 直到下一个上报周期热度记下来。已经冷却的 key 返回 (0, true)。
+func (h *hotSet) heatOf(key string, now time.Time, cur uint32) (count uint32, known bool) {
 	s := h.shard(key)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	e := s.m[key]
 	if e == nil || !now.Before(e.expiresAt) {
-		return 0
+		return 0, true
 	}
-	return heatAt(e.heat.Load(), cur)
+	raw := e.heat.Load()
+	if raw == 0 { // 从没被 recordHeat 写过：recordHeat 写入的周期编号至少是 1
+		return 0, false
+	}
+	return heatAt(raw, cur), true
 }
 
 // recordHeat 把周期 cycle 内热 key 的访问次数写进各自的条目。tables 是这个周期换下来的计数表，
