@@ -50,13 +50,14 @@ type config struct {
 	items     int
 	dbDelay   time.Duration
 	capacity  int
+	evict     bool // 缓存满时按热度淘汰；false 表示一律拒绝新 key
 	events    int
 }
 
 func parseFlags(args []string) (config, error) {
 	fs := flag.NewFlagSet("demo-server", flag.ContinueOnError)
 	var c config
-	var mode, workers string
+	var mode, workers, eviction string
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "业务 HTTP 监听地址")
 	fs.StringVar(&c.debugAddr, "debug-addr", "127.0.0.1:8081", "调试接口的 HTTP 监听地址，为空则不开启")
 	fs.StringVar(&c.redisAddr, "redis", "127.0.0.1:6379", "Redis 地址")
@@ -67,6 +68,7 @@ func parseFlags(args []string) (config, error) {
 	fs.IntVar(&c.items, "items", 10_000, "模拟 DB 里预置的商品数")
 	fs.DurationVar(&c.dbDelay, "db-delay", 5*time.Millisecond, "模拟 DB 每次查询的延迟")
 	fs.IntVar(&c.capacity, "capacity", guanlan.DefaultCapacity, "观澜本地缓存的条目数上限")
+	fs.StringVar(&eviction, "eviction", "heat", "缓存满时的做法：heat（按热度采样淘汰，默认）或 reject（一律拒绝新 key，用于对比）")
 	fs.IntVar(&c.events, "events", 4096, "/debug/events 保留的最近事件数")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
@@ -85,6 +87,13 @@ func parseFlags(args []string) (config, error) {
 	}
 	if c.guanlan && len(c.workers) == 0 {
 		return config{}, errors.New("-worker is required when -guanlan=on")
+	}
+	switch eviction {
+	case "heat":
+		c.evict = true
+	case "reject":
+	default:
+		return config{}, fmt.Errorf("-eviction must be heat or reject, got %q", eviction)
 	}
 	if c.items <= 0 || c.events <= 0 {
 		return config{}, errors.New("-items and -events must be positive")
@@ -144,7 +153,11 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		}
 		defer client.Close() // 在 HTTP 服务关闭之后执行
 		s.client = client
-		s.items = guanlan.NewCache[Item](client, "item", guanlan.WithCapacity(cfg.capacity))
+		opts := []guanlan.CacheOption{guanlan.WithCapacity(cfg.capacity)}
+		if !cfg.evict {
+			opts = append(opts, guanlan.WithoutEviction())
+		}
+		s.items = guanlan.NewCache[Item](client, "item", opts...)
 	}
 
 	lis, err := net.Listen("tcp", cfg.addr)
@@ -178,7 +191,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		close(debugDone)
 	}
 	logger.Info("demo-server listening", "addr", lis.Addr().String(), "debug", cfg.debugAddr,
-		"guanlan", cfg.guanlan, "items", cfg.items, "db_delay", cfg.dbDelay)
+		"guanlan", cfg.guanlan, "evict", cfg.evict, "items", cfg.items, "db_delay", cfg.dbDelay)
 
 	select {
 	case err = <-serveErr:

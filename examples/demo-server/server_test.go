@@ -103,7 +103,7 @@ func getItem(t *testing.T, h http.Handler, id int) Item {
 
 func TestParseFlags(t *testing.T) {
 	c, err := parseFlags(nil)
-	if err != nil || !c.guanlan || c.redisAddr != "127.0.0.1:6379" || len(c.workers) != 1 || c.items != 10_000 {
+	if err != nil || !c.guanlan || !c.evict || c.redisAddr != "127.0.0.1:6379" || len(c.workers) != 1 || c.items != 10_000 {
 		t.Fatalf("defaults = %+v, %v", c, err)
 	}
 	c, err = parseFlags([]string{"-guanlan", "off", "-worker", ""})
@@ -114,7 +114,10 @@ func TestParseFlags(t *testing.T) {
 	if err != nil || fmt.Sprint(c.workers) != "[a:1 b:2]" {
 		t.Fatalf("worker list = %v, %v", c.workers, err)
 	}
-	for _, args := range [][]string{{"-guanlan", "yes"}, {"-worker", ""}, {"-items", "0"}} {
+	if c, err := parseFlags([]string{"-eviction", "reject"}); err != nil || c.evict {
+		t.Fatalf("-eviction reject = %+v, %v", c, err)
+	}
+	for _, args := range [][]string{{"-guanlan", "yes"}, {"-worker", ""}, {"-items", "0"}, {"-eviction", "lru"}} {
 		if _, err := parseFlags(args); err == nil {
 			t.Errorf("parseFlags(%q) accepted invalid flags", args)
 		}
