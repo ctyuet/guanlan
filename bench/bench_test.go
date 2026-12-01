@@ -307,3 +307,92 @@ func TestParseFullFlags(t *testing.T) {
 		t.Error("accepted as many fillers as the capacity: the cache would never fill")
 	}
 }
+
+func TestParseRuntimeProfiles(t *testing.T) {
+	heap := "heap profile: 1: 2 [3: 4] @ heap/1048576\n...\n# runtime.MemStats\n# Alloc = 123\n# TotalAlloc = 999\n# HeapAlloc = 4567890\n# HeapSys = 1\n"
+	if n, err := parseHeapAlloc(heap); err != nil || n != 4567890 {
+		t.Fatalf("parseHeapAlloc = %d, %v", n, err)
+	}
+	if _, err := parseHeapAlloc("no stats here"); err == nil {
+		t.Error("parseHeapAlloc accepted text without HeapAlloc")
+	}
+	if n, err := parseGoroutines("goroutine profile: total 42\n1 @ 0x1\n"); err != nil || n != 42 {
+		t.Fatalf("parseGoroutines = %d, %v", n, err)
+	}
+	if _, err := parseGoroutines("something else"); err == nil {
+		t.Error("parseGoroutines accepted an unexpected header")
+	}
+}
+
+// TestWriteMemory：逐分钟一行，条目数取区间最大；条目数没超上限、堆平稳时判为通过，堆持续上涨时判为不通过。
+func TestWriteMemory(t *testing.T) {
+	cfg := config{memCapacity: 50, memRotate: time.Minute, memBatch: 60, memKeyRate: 40, memBgRate: 600, memDuration: 6 * time.Minute, memSample: 30 * time.Second}
+	r := rule{WindowMs: 1000, Threshold: 30, HotTTLMs: 60_000}
+	build := func(heapAt func(time.Duration) uint64) memResult {
+		var res memResult
+		for at := 30 * time.Second; at <= cfg.memDuration; at += cfg.memSample {
+			entries := 50
+			if at == 90*time.Second {
+				entries = 49
+			}
+			res.samples = append(res.samples, memSample{at: at, batch: int(at / time.Minute), hotKeys: 120, entries: entries,
+				heap: heapAt(at), goroutines: 30, workerWindows: int(at/time.Minute) * 60, workerHeap: 8 << 20})
+		}
+		return res
+	}
+
+	var b strings.Builder
+	writeMemory(&b, build(func(time.Duration) uint64 { return 10 << 20 }), cfg, r)
+	out := b.String()
+	for _, want := range []string{
+		"| 1m30s | 2 | 120 | 50 |", // 第二分钟里两次采样：49 和 50，取最大
+		"本地条目数始终不超过上限：通过。采样到的最大值 50，上限 50",
+		"前段到后段 +0.0%",
+		"变化在 ±10% 以内，平稳",
+		"没有失败或丢弃的请求",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("memory report has no %q:\n%s", want, out)
+		}
+	}
+
+	// 一直在涨：中段到后段仍然上涨，判为疑似持续增长。
+	b.Reset()
+	writeMemory(&b, build(func(at time.Duration) uint64 { return uint64(at/time.Second) << 20 }), cfg, r) // 每秒涨 1 MB
+	if out := b.String(); !strings.Contains(out, "**后半段仍在上涨，疑似持续增长**") {
+		t.Errorf("a steadily growing heap was not flagged:\n%s", out)
+	}
+
+	// 台阶：第 3 分钟起多了 1.4 MB，之后平稳。前段到后段超过 10%，但中段到后段不变。
+	b.Reset()
+	writeMemory(&b, build(func(at time.Duration) uint64 {
+		if at < 3*time.Minute {
+			return 7 << 20
+		}
+		return 84 << 20 / 10
+	}), cfg, r)
+	if out := b.String(); !strings.Contains(out, "增长集中在前半段，后半段没有继续上涨") {
+		t.Errorf("a one-time step was not described as such:\n%s", out)
+	}
+}
+
+func TestTrimPprofHeader(t *testing.T) {
+	in := "File: demo-server.exe\nBuild ID: C:\\Users\\someone\\AppData\\Local\\Temp\\x\\demo-server.exe\nType: inuse_space\nShowing nodes accounting for 1MB\n      flat  flat%\n"
+	out := trimPprofHeader(in)
+	if strings.Contains(out, "Users") || strings.Contains(out, "Build ID") || !strings.HasPrefix(out, "Showing nodes") {
+		t.Fatalf("trimPprofHeader kept local paths or lost the table:\n%s", out)
+	}
+}
+
+func TestMemoryScenarioIsOptIn(t *testing.T) {
+	c, err := parseFlags(nil)
+	if err != nil || c.includes("memory") {
+		t.Fatalf("-scenario all should not include memory: %v", err)
+	}
+	if c, err := parseFlags([]string{"-scenario", "memory"}); err != nil || !c.includes("memory") || c.includes("compare") {
+		t.Fatalf("-scenario memory = %+v, %v", c, err)
+	}
+	if _, err := parseFlags([]string{"-mem-duration", "200m"}); err == nil {
+		t.Error("accepted so many batches that hot keys run into the cold ids")
+	}
+}

@@ -92,6 +92,7 @@ type demoStats struct {
 		LocalMisses uint64 `json:"local_misses"`
 		Evictions   uint64 `json:"evictions"`
 		Rejections  uint64 `json:"rejections"`
+		Expired     uint64 `json:"expired"`
 	} `json:"sdk"`
 }
 

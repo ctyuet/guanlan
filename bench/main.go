@@ -13,7 +13,9 @@
 //	detect   判热延迟：在后台流量之上，挑冷门 id 突然以 -burst-rate 访问，测到 SDK 收到推送的耗时，重复 -detect-runs 次
 //	full     缓存满时的新热点：先用 -full-fillers 个刚过阈值的 key 占满容量为 -full-capacity 的本地缓存，
 //	         再让一个冷门 key 以 -burst-rate 暴涨 -full-surge；对比按热度淘汰和一律拒绝两种做法，各 -full-runs 轮
-//	all      三个都跑（默认，按默认参数约 20 分钟）
+//	memory   内存稳定性：每 -mem-rotate 换一批 -mem-batch 个新的热点 key，持续 -mem-duration，采样本地条目数、
+//	         强制 GC 之后的堆和协程数；默认 30 分钟，不包含在 all 里，要单独指定
+//	all      compare、detect、full 都跑（默认，按默认参数约 20 分钟）
 //
 // Redis 请求量取自 INFO stats 的 total_commands_processed，其他客户端的命令也会被算进去。
 // 所以测量期间不要用别的程序访问这个 Redis；每组开始前会观察 2 秒，发现别的命令就中止。
@@ -62,6 +64,14 @@ type config struct {
 	fullFill       time.Duration
 	fullSurge      time.Duration
 
+	memDuration time.Duration
+	memRotate   time.Duration
+	memSample   time.Duration
+	memBatch    int
+	memCapacity int
+	memKeyRate  float64
+	memBgRate   float64
+
 	workerPort int
 	demoPort   int
 }
@@ -70,7 +80,7 @@ func parseFlags(args []string) (config, error) {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	var c config
 	fs.StringVar(&c.redisAddr, "redis", "127.0.0.1:6379", "Redis 地址（不会写进报告）")
-	fs.StringVar(&c.scenario, "scenario", "all", "compare、detect、full 或 all")
+	fs.StringVar(&c.scenario, "scenario", "all", "compare、detect、full、memory 或 all（all 不含 memory）")
 	fs.StringVar(&c.repo, "repo", "..", "仓库根目录，用来编译 Worker 和 demo-server")
 	fs.StringVar(&c.rulesPath, "rules", "rules.json", "Worker 的规则文件")
 	fs.StringVar(&c.outDir, "out", "results", "保存报告和进程日志的目录")
@@ -93,14 +103,21 @@ func parseFlags(args []string) (config, error) {
 	fs.Float64Var(&c.fullFillerRate, "full-filler-rate", 40, "每个填充 key 的访问速率（次/秒），要刚好超过判热阈值")
 	fs.DurationVar(&c.fullFill, "full-fill", 20*time.Second, "暴涨前填充缓存的时长（另加 0～value_ttl 的随机抖动）")
 	fs.DurationVar(&c.fullSurge, "full-surge", 15*time.Second, "暴涨持续的时长，要比 value_ttl 长")
+	fs.DurationVar(&c.memDuration, "mem-duration", 30*time.Minute, "内存稳定性场景的时长")
+	fs.DurationVar(&c.memRotate, "mem-rotate", time.Minute, "多久换一批热点 key")
+	fs.DurationVar(&c.memSample, "mem-sample", 10*time.Second, "采样间隔")
+	fs.IntVar(&c.memBatch, "mem-batch", 60, "每批热点 key 的个数")
+	fs.IntVar(&c.memCapacity, "mem-capacity", 50, "内存稳定性场景里本地缓存的容量")
+	fs.Float64Var(&c.memKeyRate, "mem-key-rate", 40, "每个热点 key 的访问速率（次/秒）")
+	fs.Float64Var(&c.memBgRate, "mem-bg-rate", 600, "内存稳定性场景的 Zipf 背景流量（次/秒），0 表示不加")
 	fs.IntVar(&c.workerPort, "worker-port", 17700, "Worker 的 gRPC 端口，调试端口用下一个")
 	fs.IntVar(&c.demoPort, "demo-port", 18080, "demo-server 的业务端口，调试端口用下一个")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
 	switch {
-	case c.scenario != "all" && c.scenario != "compare" && c.scenario != "detect" && c.scenario != "full":
-		return config{}, fmt.Errorf("-scenario must be all, compare, detect or full, got %q", c.scenario)
+	case c.scenario != "all" && c.scenario != "compare" && c.scenario != "detect" && c.scenario != "full" && c.scenario != "memory":
+		return config{}, fmt.Errorf("-scenario must be all, compare, detect, full or memory, got %q", c.scenario)
 	case c.zipfS <= 1:
 		return config{}, errors.New("-zipf-s must be greater than 1")
 	case c.rate <= 0 || c.ids <= 1 || c.runs <= 0 || c.conc <= 0 || c.detectRuns <= 0 || c.burstRate <= 0:
@@ -113,6 +130,10 @@ func parseFlags(args []string) (config, error) {
 		return config{}, errors.New("-full-fillers must be larger than -full-capacity, otherwise the cache never fills")
 	case fullFillerBase+c.fullFillers > c.ids*9/10:
 		return config{}, errors.New("-full-fillers is too large for -ids")
+	case c.memDuration <= 0 || c.memRotate <= 0 || c.memSample <= 0 || c.memBatch <= 0 || c.memCapacity <= 0 || c.memKeyRate <= 0:
+		return config{}, errors.New("-mem-duration, -mem-rotate, -mem-sample, -mem-batch, -mem-capacity and -mem-key-rate must be positive")
+	case memBase+(int(c.memDuration/c.memRotate)+2)*c.memBatch > c.ids*9/10:
+		return config{}, errors.New("-mem-duration / -mem-rotate * -mem-batch is too large for -ids: hot keys would run into the cold ids")
 	}
 	var err error
 	if c.repo, err = filepath.Abs(c.repo); err != nil {
@@ -147,6 +168,10 @@ func run(ctx context.Context, cfg config) error {
 	r, err := loadRule(cfg.rulesPath)
 	if err != nil {
 		return err
+	}
+	if cfg.includes("memory") && cfg.memKeyRate*float64(r.WindowMs)/1000 < float64(r.Threshold)*1.2 {
+		return fmt.Errorf("-mem-key-rate %.0f/s is too close to the threshold (%d per %d ms): keys may not become hot",
+			cfg.memKeyRate, r.Threshold, r.WindowMs)
 	}
 	if cfg.includes("full") && cfg.fullFillerRate*float64(r.WindowMs)/1000 < float64(r.Threshold)*1.2 {
 		return fmt.Errorf("-full-filler-rate %.0f/s is too close to the threshold (%d per %d ms): fillers may not stay hot",
@@ -205,6 +230,13 @@ func run(ctx context.Context, cfg config) error {
 		}
 		runErr = err
 	}
+	if runErr == nil && cfg.includes("memory") {
+		res, err := e.runMemory(ctx, progress)
+		if len(res.samples) > 0 {
+			writeMemory(&b, res, cfg, r)
+		}
+		runErr = err
+	}
 	if runErr != nil {
 		fmt.Fprintf(&b, "**压测中止：** %v\n", runErr)
 	}
@@ -219,8 +251,10 @@ func run(ctx context.Context, cfg config) error {
 	return runErr
 }
 
-// includes 报告这次是否要跑 scenario 这个场景。
-func (c config) includes(scenario string) bool { return c.scenario == "all" || c.scenario == scenario }
+// includes 报告这次是否要跑 scenario 这个场景。memory 要跑半小时，all 不包含它。
+func (c config) includes(scenario string) bool {
+	return c.scenario == scenario || (c.scenario == "all" && scenario != "memory")
+}
 
 // writeHeader 输出报告开头：版本与环境、规则，以及对照实验的参数（只在跑了对照实验时）。
 func writeHeader(b *strings.Builder, cfg config, r rule, git gitInfo, redisVersion string, rtt50, rtt99 int64) {
