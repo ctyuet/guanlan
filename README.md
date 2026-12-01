@@ -1,0 +1,125 @@
+# 观澜（Guanlan）
+
+Go 语言的热点 key 探测与本地缓存中间件：实时发现突然变热的 key，把它们缓存在业务进程本地，挡住打向单个 Redis 分片的流量。
+
+Redis 集群按 key 分片，同一个 key 的请求总是落在同一个节点上。一件爆款商品、一条热搜，就能把某一个分片打满，加机器也分摊不了。观澜让每个业务实例把访问计数批量上报给 Worker，Worker 汇总所有实例的计数、按滑动窗口判热，再把热 key 推送回所有实例；之后这些 key 由各实例的本地缓存直接返回。
+
+## 压测结论（v0.2）
+
+| 场景 | 结果 |
+|---|---|
+| Redis 请求量：1 万个 id，Zipf 分布（s=1.1），3000 次/秒，开关观澜对照 | **下降 47.0%**。按 Zipf 公式，应该被判热的 key 占流量 41.7%；实测热 key 承担了 47.6% 的读取 |
+| 接口延迟（同上） | P50 降低 65.8%，P99 降低 18.6% |
+| 判热延迟：冷门 key 突然以 5000 次/秒访问，测 100 次 | P50 256 ms，P99 480 ms。几毫秒就达到阈值，主要时间花在等下一次上报（每 500 ms 一次） |
+| 缓存满时出现新热点：50 个位置被刚过阈值的 key 占满，一个 key 暴涨 | 判热后 **7.5～9.4 ms** 进入本地缓存；“满了一律拒绝”的做法要等 0～10 s，期间每秒 700 多次回源打到 Redis |
+| 内存稳定性：每分钟换一批热点，持续 30 分钟 | 本地条目数始终不超过上限，热 key 不累积，演示服务的堆在后半段没有增长 |
+
+所有数字都在一台开发机上测得：Worker、演示服务和压测器跑在同一台机器上，Redis 跑在本机的虚拟机里（2 个 vCPU）。比例比绝对值更有意义；延迟受环境影响较大，P50 的降幅比热 key 的流量占比大，推测有一部分来自 Redis 压力减轻后自己变快。测法、原始报告和逐条解读见 [docs/benchmark.md](docs/benchmark.md)。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    subgraph app["业务实例 × N"]
+        sdk["观澜 SDK<br/>访问计数 · 热 key 集合 · 本地缓存"]
+    end
+    w["Worker<br/>滑动窗口判热"]
+    src[("Redis / DB")]
+    sdk -- "① 每 500 ms 批量上报计数" --> w
+    w -- "② 推送热 key" --> sdk
+    sdk -- "③ 非热 key，或本地没有时回源" --> src
+```
+
+1. 业务通过 `GetOrLoad` 读取数据。SDK 先在内存里给这个 key 计数，不访问网络，开销几十纳秒。
+2. 后台协程每 500 ms 把计数批量上报给 Worker；key 按一致性哈希分配到 Worker，所有实例对同一个 key 选中同一个节点。
+3. Worker 用滑动窗口汇总所有实例的计数，达到规则阈值就判热，推送给同一应用的所有实例。热度还在时续期，热度消退后到期移除。
+4. 热 key 由本地缓存返回。本地值有独立的有效期（`value_ttl`），到期后经 singleflight 回源一次，同一时刻同一个 key 只有一个请求回源。非热 key 直接回源，不占本地内存。
+5. 本地缓存有容量上限。满了以后按热度采样淘汰：新 key 的热度至少是被淘汰者的两倍才替换，突然暴涨的 key 几毫秒内就能进来。
+
+设计细节、一致性模型和取舍见 [docs/design.md](docs/design.md)。
+
+## 快速开始
+
+需要 Go 1.25 或更高版本。演示服务和压测器还需要一个 Redis，可以用 Docker 起一个：
+
+```bash
+docker run -d --name guanlan-redis -p 6379:6379 redis:7-alpine
+```
+
+### 1. 启动 Worker
+
+```bash
+go run ./cmd/worker -rules examples/rules.json
+```
+
+[examples/rules.json](examples/rules.json) 里只有一条规则：应用 `demo` 下前缀为 `item:` 的 key，1 秒内被访问 500 次就判热，热 key 状态有效 60 秒，本地值有效 10 秒。没有匹配任何规则的 key 不参与统计。
+
+### 2. 在代码里使用
+
+```go
+client, err := guanlan.NewClient(
+	guanlan.WithApp("demo"),
+	guanlan.WithWorkers("127.0.0.1:7700"),
+)
+if err != nil {
+	return err
+}
+defer client.Close()
+
+// 每种需要缓存的数据建一个 Cache，共用同一个 Client。命名空间作为 key 的前缀（item:42），规则按前缀匹配。
+items := guanlan.NewCache[Item](client, "item", guanlan.WithCapacity(5000))
+
+item, err := items.GetOrLoad(ctx, "42", func(ctx context.Context) (Item, error) {
+	return loadFromRedisOrDB(ctx, 42) // 原有的读取逻辑
+})
+
+items.Invalidate("42") // 数据更新之后调用，删除本实例的本地副本
+```
+
+从 `GetOrLoad` 拿到的值被所有调用方共享，只能读。需要自己控制缓存逻辑时，可以只用 `client.Report(key)` 和 `client.IsHot(key)`。`client.Stats()` 返回上报、命中、回源、淘汰等计数。
+
+### 3. 看效果
+
+猛打一个 key，看它多久被判热：
+
+```bash
+go -C examples run ./hotkey-smoke -key item:42 -rate 5000
+```
+
+演示服务：一个商品详情接口，读取依次经过本地缓存、Redis、模拟数据库，`-guanlan off` 是关闭观澜的对照组：
+
+```bash
+go -C examples run ./demo-server -redis 127.0.0.1:6379 -worker 127.0.0.1:7700
+curl http://127.0.0.1:8080/item/42
+curl http://127.0.0.1:8081/debug/stats   # 各层承担的读取次数、SDK 计数
+```
+
+压测器会自己编译并启动 Worker 和演示服务，按固定速率施加流量，输出 markdown 报告。下面是缩短时长的快速版，正式测量的参数见 [docs/benchmark.md](docs/benchmark.md)：
+
+```bash
+go -C bench run . -redis 127.0.0.1:6379 -scenario compare -runs 1 -warmup 10s -duration 20s
+```
+
+压测器会删除演示服务写进 Redis 的数据（只删 `guanlan-demo:item:*`），并检查测量期间有没有别的客户端在访问这个 Redis。有失败或丢弃请求的组会标为作废、不计入汇总；单机环境偶尔会有一组因为短暂的停顿作废，重跑即可。`examples/` 和 `bench/` 是单独的 Go 模块，所以用 `go -C` 运行。
+
+## 当前状态
+
+v0.2，单 Worker 部署。
+
+- **已实现：** 访问计数聚合与批量上报、一致性哈希路由、滑动窗口判热、推送与续期、新连接全量下发、断线重连；本地缓存（容量上限、值的独立有效期、按热度采样淘汰、过期清理）、`GetOrLoad` 与 singleflight；`Stats()`、事件钩子、Worker 调试接口；演示服务和压测器。
+- **还没做：** etcd 服务发现与多 Worker（v0.3）；失效广播，目前 `Invalidate` 只删除本实例的副本，其他实例的副本最迟在 `value_ttl` 后过期（v0.4）；Worker 回收空闲的滑动窗口（v0.4）；性能优化（v0.5）；Prometheus 指标（v1.0）。完整列表见 [design.md 第 8 节](docs/design.md#8-实现状态)。
+- **适用范围：** 能容忍秒级不一致的读多写少数据，例如商品详情、文章内容、配置。库存、余额这类必须强一致的数据不要放进本地缓存。
+
+架构借鉴了京东 hotkey 和搜狐 HotCaffeine（都是 Java 实现），在路由、热 key 的生命周期、一致性和连接管理上做了不同的选择，对比见 [design.md 第 6 节](docs/design.md#6-设计取舍)。各阶段做了什么、踩过哪些坑，见 [docs/evolution.md](docs/evolution.md)。
+
+## 开发
+
+```bash
+make test   # go test -race，覆盖 SDK、examples、bench 三个模块；-race 需要 gcc（Windows 上用 MinGW-w64）
+make vet
+make proto  # 修改 api/proto/guanlan.proto 之后重新生成代码，需要 protoc
+```
+
+## 许可证
+
+[MIT](LICENSE)
