@@ -8,9 +8,9 @@ Redis 集群按 key 分片，同一个 key 的请求总是落在同一个节点�
 
 | 场景 | 结果 |
 |---|---|
-| Redis 请求量：1 万个 id，Zipf 分布（s=1.1），3000 次/秒，开关观澜对照 | **下降 47.0%**。按 Zipf 公式，应该被判热的 key 占流量 41.7%；实测热 key 承担了 47.6% 的读取 |
+| Redis 请求量：1 万个 id，Zipf 分布（s=1.1），3000 次/秒，判热阈值 30 次/秒（总流量的 1%），开关观澜对照 | **下降 47.0%**。按 Zipf 公式，应该被判热的 key 占流量 41.7%；实测本地缓存承担了 47.6% 的读取 |
 | 接口延迟（同上） | P50 降低 65.8%，P99 降低 18.6% |
-| 判热延迟：冷门 key 突然以 5000 次/秒访问，测 100 次 | P50 256 ms，P99 480 ms。几毫秒就达到阈值，主要时间花在等下一次上报（每 500 ms 一次） |
+| 判热延迟：冷门 key 突然以 5000 次/秒访问，测 100 次 | P50 256 ms，P99 480 ms。几毫秒就达到阈值（30 次），主要时间花在等下一次上报（每 500 ms 一次） |
 | 缓存满时出现新热点：50 个位置被刚过阈值的 key 占满，一个 key 暴涨 | 判热后 **7.5～9.4 ms** 进入本地缓存；“满了一律拒绝”的做法要等 0～10 s，期间每秒 700 多次回源打到 Redis |
 | 内存稳定性：每分钟换一批热点，持续 30 分钟 | 本地条目数始终不超过上限，热 key 不累积，演示服务的堆在后半段没有增长 |
 
@@ -40,7 +40,7 @@ flowchart LR
 
 ## 快速开始
 
-需要 Go 1.25 或更高版本。演示服务和压测器还需要一个 Redis，可以用 Docker 起一个：
+需要 Go 1.25.5 或更高版本。演示服务和压测器还需要一个 Redis，可以用 Docker 起一个：
 
 ```bash
 docker run -d --name guanlan-redis -p 6379:6379 redis:7-alpine
@@ -120,6 +120,27 @@ make vet
 make proto  # 修改 api/proto/guanlan.proto 之后重新生成代码，需要 protoc
 ```
 
+## 致谢
+
+观澜是我一边学一边做出来的。热 key 怎么发现、发现之后怎么挡住流量，这些问题早有前辈认真想过，观澜的很多设计都受到了他们的启发。下面这些项目，有的给了我思路，有的直接撑起了观澜的地基，在这里认真地说一声谢谢 (｡•ᴗ•｡)♡
+
+* [jd-platform-opensource / hotkey](https://gitee.com/jd-platform-opensource/hotkey)
+* [sohutv / hotcaffeine](https://github.com/sohutv/hotcaffeine)
+* [redis / redis](https://github.com/redis/redis)
+* [grpc / grpc-go](https://github.com/grpc/grpc-go)
+* [protocolbuffers / protobuf-go](https://github.com/protocolbuffers/protobuf-go)
+* [golang / sync](https://github.com/golang/sync)
+* [redis / go-redis](https://github.com/redis/go-redis)
+* [uber-go / goleak](https://github.com/uber-go/goleak)
+
+观澜还很稚嫩，有想得不周全的地方，欢迎大家指出来。如果有一天它也能帮到谁，那这份源自开源的善意，便有了新的回响 ✨
+
 ## 许可证
 
 [MIT](LICENSE)
+
+## 点个 ⭐ 吧 ٩(◕‿◕｡)۶
+
+如果观澜帮到了你，或者你觉得这个小东西还挺好玩，请顺手点个 ⭐ 吧～ 每一颗 ⭐ 都是作者继续折腾下去的动力！
+
+发现了 bug、有奇思妙想，或者只是想聊聊热 key，都欢迎来 Issue 里坐坐 (●'◡'●)
