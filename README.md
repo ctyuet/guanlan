@@ -122,7 +122,7 @@ make proto  # 修改 api/proto/guanlan.proto 之后重新生成代码，需要 p
 
 ## 致谢
 
-观澜是我一边学一边做出来的。热 key 怎么发现、发现之后怎么挡住流量，这些问题早有前辈认真想过，观澜的很多设计都受到了他们的启发。下面这些项目，有的给了我思路，有的直接撑起了观澜的地基，在这里认真地说一声谢谢 (｡•ᴗ•｡)♡
+观澜是我一边学一边做出来的。热 key 怎么发现、发现之后怎么挡住流量，这些问题早有前辈认真想过，观澜的很多设计都受到了他们的启发。下面这些项目，有的给了我思路，有的直接撑起了观澜的地基，在这里认真地向前辈们说一声谢谢 (｡•ᴗ•｡)♡
 
 * [jd-platform-opensource / hotkey](https://gitee.com/jd-platform-opensource/hotkey)
 * [sohutv / hotcaffeine](https://github.com/sohutv/hotcaffeine)
