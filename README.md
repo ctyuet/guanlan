@@ -112,8 +112,6 @@ v0.2，单 Worker 部署。
 - **还没做：** etcd 服务发现与多 Worker（v0.3）；失效广播，目前 `Invalidate` 只删除本实例的副本，其他实例的副本最迟在 `value_ttl` 后过期（v0.4）；Worker 回收空闲的滑动窗口（v0.4）；性能优化（v0.5）；Prometheus 指标（v1.0）。完整列表见 [design.md 第 8 节](docs/design.md#8-实现状态)。
 - **适用范围：** 能容忍秒级不一致的读多写少数据，例如商品详情、文章内容、配置。库存、余额这类必须强一致的数据不要放进本地缓存。
 
-架构借鉴了京东 hotkey 和搜狐 HotCaffeine（都是 Java 实现），在路由、热 key 的生命周期、一致性和连接管理上做了不同的选择，对比见 [design.md 第 6 节](docs/design.md#6-设计取舍)。各阶段做了什么、踩过哪些坑，见 [docs/evolution.md](docs/evolution.md)。
-
 ## 开发
 
 ```bash
