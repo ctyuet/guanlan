@@ -1,5 +1,7 @@
 # 观澜（Guanlan）
 
+[![CI](https://github.com/ctyuet/guanlan/actions/workflows/ci.yml/badge.svg)](https://github.com/ctyuet/guanlan/actions/workflows/ci.yml)
+
 Go 语言的热点 key 探测与本地缓存中间件：实时发现突然变热的 key，把它们缓存在业务进程本地，挡住打向单个 Redis 分片的流量。
 
 Redis 集群按 key 分片，同一个 key 的请求总是落在同一个节点上。一件爆款商品、一条热搜，就能把某一个分片打满，加机器也分摊不了。观澜让每个业务实例把访问计数批量上报给 Worker，Worker 汇总所有实例的计数、按滑动窗口判热，再把热 key 推送回所有实例；之后这些 key 由各实例的本地缓存直接返回。
