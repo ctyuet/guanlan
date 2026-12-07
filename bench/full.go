@@ -106,14 +106,14 @@ func (e *env) runFullGroup(ctx context.Context, r *fullResult, jitter time.Durat
 	} else if n > 5 {
 		return fmt.Errorf("2 秒内有 %d 条命令来自其他客户端：请关掉 Redis 图形化工具等程序后重试", n)
 	}
-	statsURL := "http://" + e.demoDebugAddr() + "/debug/stats"
+	statsURL := e.demoDebugURL(0) + "/debug/stats"
 
 	// 填充：fullFillers 个 key 轮流访问，每个 fullFillerRate 次/秒，刚好超过判热阈值。
 	fillRec := newRecorder(e.cfg.conc)
 	fillRec.on.Store(true)
 	fillClient := newHTTPClient(e.cfg.conc)
 	defer fillClient.CloseIdleConnections()
-	fill := &loadGen{baseURL: "http://" + e.demoAddr(), client: fillClient, workers: e.cfg.conc, rec: fillRec}
+	fill := &loadGen{targets: []string{e.demoURL(0)}, client: fillClient, workers: e.cfg.conc, rec: fillRec}
 	fillCtx, fillCancel := context.WithCancel(ctx)
 	fillDone := make(chan int64, 1)
 	next := 0
@@ -170,7 +170,7 @@ func (e *env) runFullGroup(ctx context.Context, r *fullResult, jitter time.Durat
 	surgeRec.on.Store(true)
 	surgeClient := newHTTPClient(32)
 	defer surgeClient.CloseIdleConnections()
-	surge := &loadGen{baseURL: "http://" + e.demoAddr(), client: surgeClient, workers: 32, rec: surgeRec}
+	surge := &loadGen{targets: []string{e.demoURL(0)}, client: surgeClient, workers: 32, rec: surgeRec}
 	sctx, scancel := context.WithTimeout(ctx, e.cfg.fullSurge)
 	defer scancel()
 	surgeDone := make(chan int64, 1)
@@ -211,7 +211,7 @@ func (e *env) runFullGroup(ctx context.Context, r *fullResult, jitter time.Durat
 // watchAdmission 轮询 demo-server 的事件记录，等 id 先被判热、再写入本地缓存，返回两个事件的时刻。
 // ctx 结束时返回已经看到的部分。
 func (e *env) watchAdmission(ctx context.Context, id int) (hotAt, storedAt time.Time, hot, stored bool) {
-	url := "http://" + e.demoDebugAddr() + "/debug/events?key=item:" + strconv.Itoa(id)
+	url := e.demoDebugURL(0) + "/debug/events?key=item:" + strconv.Itoa(id)
 	for {
 		var ev struct {
 			Events []struct {

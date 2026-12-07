@@ -123,6 +123,13 @@ func writeCompare(b *strings.Builder, groups []groupResult) {
 			ms(percentile(g.lat, 0.5)), ms(percentile(g.lat, 0.9)), ms(percentile(g.lat, 0.99)), ms(percentile(g.lat, 1)),
 			g.failed, g.dropped, check, verdict)
 	}
+	workers := 0
+	for _, g := range groups {
+		workers = max(workers, g.workers)
+	}
+	if workers > 1 {
+		fmt.Fprintf(b, "\n开启观澜的组里，SDK 看到 %d 个 Worker。\n", workers)
+	}
 	b.WriteString("\n计数核对 = Redis 统计的命令数 − 按 demo-server 计数推算的命令数。差值来自新建连接的握手命令（每条连接 3 条），" +
 		"以及两次读取计数之间相差的几毫秒，相对窗口内几万条命令可以忽略。标了 ⚠ 的组差值过大，可能有别的客户端在访问 Redis。\n\n" +
 		"一组有失败或丢弃的请求（压测器没跟上设定速率，流量和其他组不同），或者计数核对差值过大，就作废，不计入汇总。\n\n")

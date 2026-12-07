@@ -109,7 +109,7 @@ func TestLoadGenRate(t *testing.T) {
 	defer srv.Close()
 
 	rec := newRecorder(8)
-	g := &loadGen{baseURL: srv.URL, client: newHTTPClient(8), workers: 8, rec: rec}
+	g := &loadGen{targets: []string{srv.URL}, client: newHTTPClient(8), workers: 8, rec: rec}
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
 	go func() {

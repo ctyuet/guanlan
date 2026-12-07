@@ -12,17 +12,20 @@ import (
 	"time"
 )
 
-// loadGen 按固定速率向 demo-server 发 GET /item/{id}。
+// loadGen 按固定速率向 demo-server 发 GET /item/{id}，有多个 demo-server 时按请求轮流发给它们。
 //
 // 这是开环压测：发送节奏只由速率决定，不等上一个请求返回。服务变慢时请求在 workers 个并发里排队，
 // 排不下就记为丢弃，这一轮作废。闭环压测（固定并发、能发多快发多快）的请求量会随服务快慢变化，
 // 判热阈值又是按每秒次数算的，开关观澜两组看到的流量就不一样了。
 type loadGen struct {
-	baseURL string
+	targets []string // demo-server 的地址，例如 http://127.0.0.1:18080
 	client  *http.Client
 	workers int
 	rec     *recorder // 为 nil 时不记录
 }
+
+// job 是一个待发的请求：访问哪个 id，发给第几个 demo-server。
+type job struct{ id, target int }
 
 func newHTTPClient(conns int) *http.Client {
 	return &http.Client{
@@ -35,7 +38,7 @@ func newHTTPClient(conns int) *http.Client {
 // run 以 rate 次/秒的速率发请求，直到 ctx 结束，等所有在途请求返回后才返回。
 // next 生成下一个 id，只在调度协程里串行调用，所以同一个种子得到同一个请求序列。
 func (g *loadGen) run(ctx context.Context, rate float64, next func() int) (sent, dropped int64) {
-	jobs := make(chan int, g.workers*4)
+	jobs := make(chan job, g.workers*4)
 	var wg sync.WaitGroup
 	for w := range g.workers {
 		wg.Go(func() { g.worker(w, jobs) })
@@ -55,7 +58,7 @@ loop:
 		due := int64(rate * time.Since(start).Seconds())
 		for ; sent < due; sent++ {
 			select {
-			case jobs <- next():
+			case jobs <- job{id: next(), target: int(sent % int64(len(g.targets)))}:
 			default:
 				dropped++
 			}
@@ -66,11 +69,11 @@ loop:
 	return sent, dropped
 }
 
-func (g *loadGen) worker(w int, jobs <-chan int) {
-	for id := range jobs {
+func (g *loadGen) worker(w int, jobs <-chan job) {
+	for j := range jobs {
 		record := g.rec != nil && g.rec.on.Load()
 		t0 := nanotime()
-		ok := g.get(id)
+		ok := g.get(j)
 		d := nanotime() - t0
 		if record {
 			g.rec.add(w, d, ok)
@@ -78,8 +81,8 @@ func (g *loadGen) worker(w int, jobs <-chan int) {
 	}
 }
 
-func (g *loadGen) get(id int) bool {
-	resp, err := g.client.Get(g.baseURL + "/item/" + strconv.Itoa(id))
+func (g *loadGen) get(j job) bool {
+	resp, err := g.client.Get(g.targets[j.target] + "/item/" + strconv.Itoa(j.id))
 	if err != nil {
 		return false
 	}

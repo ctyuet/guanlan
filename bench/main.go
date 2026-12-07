@@ -15,7 +15,13 @@
 //	         再让一个冷门 key 以 -burst-rate 暴涨 -full-surge；对比按热度淘汰和一律拒绝两种做法，各 -full-runs 轮
 //	memory   内存稳定性：每 -mem-rotate 换一批 -mem-batch 个新的热点 key，持续 -mem-duration，采样本地条目数、
 //	         强制 GC 之后的堆和协程数；默认 30 分钟，不包含在 all 里，要单独指定
+//	failover 故障恢复：对 -workers 里最后一个 Worker 轮流执行 docker stop 和 docker kill（通过 -fault-cmd），
+//	         测所有 SDK 摘除它、它负责的热 key 在其他 Worker 上重新判热、再拉起后重新加入的时间；
+//	         需要 -etcd，不包含在 all 里
 //	all      compare、detect、full 都跑（默认，按默认参数约 20 分钟）
+//
+// 指定 -etcd 时不在本机起 Worker，demo-server 通过 etcd 发现已部署的 Worker（v0.3 的多 Worker 环境），
+// 这时 all 只包含 compare 和 detect；-instances 起多个 demo-server，压测流量轮流发给它们（只用于 compare）。
 //
 // Redis 请求量取自 INFO stats 的 total_commands_processed，其他客户端的命令也会被算进去。
 // 所以测量期间不要用别的程序访问这个 Redis；每组开始前会观察 2 秒，发现别的命令就中止。
@@ -27,11 +33,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -74,6 +83,14 @@ type config struct {
 
 	workerPort int
 	demoPort   int
+
+	etcd      string // 不为空时 Worker 由外部提供，demo-server 通过这个 etcd 发现它们
+	instances int    // demo-server 的个数
+
+	workers      []string // failover：所有外部 Worker 的 gRPC 地址，故障注入针对最后一个
+	faultCmd     string   // failover：故障命令，{action} 换成 stop、kill、start、inspect
+	faultRuns    int
+	faultTimeout time.Duration
 }
 
 func parseFlags(args []string) (config, error) {
@@ -111,13 +128,25 @@ func parseFlags(args []string) (config, error) {
 	fs.Float64Var(&c.memKeyRate, "mem-key-rate", 40, "每个热点 key 的访问速率（次/秒）")
 	fs.Float64Var(&c.memBgRate, "mem-bg-rate", 600, "内存稳定性场景的 Zipf 背景流量（次/秒），0 表示不加")
 	fs.IntVar(&c.workerPort, "worker-port", 17700, "Worker 的 gRPC 端口，调试端口用下一个")
-	fs.IntVar(&c.demoPort, "demo-port", 18080, "demo-server 的业务端口，调试端口用下一个")
+	fs.IntVar(&c.demoPort, "demo-port", 18080, "demo-server 的业务端口，调试端口用下一个；多个 demo-server 时依次加 2")
+	fs.StringVar(&c.etcd, "etcd", "", "etcd 地址，多个用逗号分隔（不会写进报告）。指定后不在本机起 Worker，demo-server 通过 etcd 发现已部署的 Worker")
+	fs.IntVar(&c.instances, "instances", 1, "demo-server 的个数，压测流量按请求轮流发给它们；大于 1 时只能跑 compare 和 failover")
+	var workers string
+	fs.StringVar(&workers, "workers", "", "failover：所有 Worker 注册的 gRPC 地址，逗号分隔，故障注入针对最后一个；调试接口是端口加 1（不会写进报告）")
+	fs.StringVar(&c.faultCmd, "fault-cmd", "", "failover：对最后一个 Worker 执行 docker 子命令的命令行，{action} 会换成 stop、kill、start、inspect，例如 ssh <主机> docker {action} guanlan-worker-2")
+	fs.IntVar(&c.faultRuns, "fault-runs", 3, "failover：docker stop 和 docker kill 各做几次")
+	fs.DurationVar(&c.faultTimeout, "fault-timeout", 30*time.Second, "failover：等待摘除、恢复、重新加入的最长时间")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
+	for _, w := range strings.Split(workers, ",") {
+		if w = strings.TrimSpace(w); w != "" {
+			c.workers = append(c.workers, w)
+		}
+	}
 	switch {
-	case c.scenario != "all" && c.scenario != "compare" && c.scenario != "detect" && c.scenario != "full" && c.scenario != "memory":
-		return config{}, fmt.Errorf("-scenario must be all, compare, detect, full or memory, got %q", c.scenario)
+	case !slices.Contains([]string{"all", "compare", "detect", "full", "memory", "failover"}, c.scenario):
+		return config{}, fmt.Errorf("-scenario must be all, compare, detect, full, memory or failover, got %q", c.scenario)
 	case c.zipfS <= 1:
 		return config{}, errors.New("-zipf-s must be greater than 1")
 	case c.rate <= 0 || c.ids <= 1 || c.runs <= 0 || c.conc <= 0 || c.detectRuns <= 0 || c.burstRate <= 0:
@@ -134,6 +163,24 @@ func parseFlags(args []string) (config, error) {
 		return config{}, errors.New("-mem-duration, -mem-rotate, -mem-sample, -mem-batch, -mem-capacity and -mem-key-rate must be positive")
 	case memBase+(int(c.memDuration/c.memRotate)+2)*c.memBatch > c.ids*9/10:
 		return config{}, errors.New("-mem-duration / -mem-rotate * -mem-batch is too large for -ids: hot keys would run into the cold ids")
+	case c.instances < 1:
+		return config{}, errors.New("-instances must be positive")
+	case c.instances > 1 && c.scenario != "compare" && c.scenario != "failover":
+		return config{}, errors.New("-instances greater than 1 only works with -scenario compare or failover")
+	case c.scenario == "failover" && (c.etcd == "" || len(c.workers) < 2):
+		return config{}, errors.New("-scenario failover needs -etcd and at least 2 -workers")
+	case c.scenario == "failover" && (!strings.Contains(c.faultCmd, "{action}") || c.faultRuns <= 0 || c.faultTimeout <= 0):
+		return config{}, errors.New("-scenario failover needs -fault-cmd containing {action}, and positive -fault-runs and -fault-timeout")
+	case c.etcd != "" && (c.scenario == "full" || c.scenario == "memory"):
+		// 这两个场景要求 Worker 从空白状态开始（full），或者要读本机 Worker 的调试接口（memory）。
+		return config{}, fmt.Errorf("-scenario %s needs the local worker, drop -etcd", c.scenario)
+	}
+	for _, w := range c.workers {
+		if _, port, err := net.SplitHostPort(w); err != nil {
+			return config{}, fmt.Errorf("-workers: %w", err)
+		} else if _, err := strconv.Atoi(port); err != nil {
+			return config{}, fmt.Errorf("-workers: bad port in %q", w)
+		}
 	}
 	var err error
 	if c.repo, err = filepath.Abs(c.repo); err != nil {
@@ -237,6 +284,13 @@ func run(ctx context.Context, cfg config) error {
 		}
 		runErr = err
 	}
+	if runErr == nil && cfg.includes("failover") {
+		results, overhead, err := e.runFailover(ctx, progress)
+		if len(results) > 0 {
+			writeFailover(&b, results, overhead, cfg)
+		}
+		runErr = err
+	}
 	if runErr != nil {
 		fmt.Fprintf(&b, "**压测中止：** %v\n", runErr)
 	}
@@ -251,9 +305,13 @@ func run(ctx context.Context, cfg config) error {
 	return runErr
 }
 
-// includes 报告这次是否要跑 scenario 这个场景。memory 要跑半小时，all 不包含它。
+// includes 报告这次是否要跑 scenario 这个场景。memory 要跑半小时，failover 要准备故障命令，all 都不包含；
+// 指定 -etcd 时 all 也不包含 full。
 func (c config) includes(scenario string) bool {
-	return c.scenario == scenario || (c.scenario == "all" && scenario != "memory")
+	if c.scenario == scenario {
+		return true
+	}
+	return c.scenario == "all" && scenario != "memory" && scenario != "failover" && (c.etcd == "" || scenario != "full")
 }
 
 // writeHeader 输出报告开头：版本与环境、规则，以及对照实验的参数（只在跑了对照实验时）。
@@ -268,6 +326,11 @@ func writeHeader(b *strings.Builder, cfg config, r rule, git gitInfo, redisVersi
 	fmt.Fprintf(b, "## 端到端压测 %s\n\n", time.Now().Format("2006-01-02"))
 	fmt.Fprintf(b, "- commit：%s；%s/%s，%d 个逻辑 CPU，%s；计时：%s\n", commit, runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version(), clockSource)
 	fmt.Fprintf(b, "- Redis %s，在虚拟机里；压测机到 Redis 的往返（PING 500 次）P50 %s ms，P99 %s ms\n", redisVersion, ms(rtt50), ms(rtt99))
+	if cfg.etcd == "" {
+		b.WriteString("- Worker：本机 1 个，和 demo-server 一起每组新起\n")
+	} else {
+		fmt.Fprintf(b, "- Worker：已部署的 Worker，demo-server 通过 etcd 发现；各组之间不重启，热 key 状态会保留到 hot_ttl 过期；demo-server %d 个，请求轮流发给它们\n", cfg.instances)
+	}
 	fmt.Fprintf(b, "- 规则：窗口 %d ms，阈值 %d 次，hot_ttl %d s，value_ttl %d s；模拟 DB 延迟 %s；随机种子 %d\n",
 		r.WindowMs, r.Threshold, r.HotTTLMs/1000, r.ValueTTLMs/1000, cfg.dbDelay, cfg.seed)
 	if cfg.includes("compare") {

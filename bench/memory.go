@@ -83,7 +83,7 @@ func (e *env) runMemory(ctx context.Context, progress func(string)) (res memResu
 	launch := func(workers int, rate float64, next func() int) gen {
 		rec := newRecorder(workers)
 		rec.on.Store(true)
-		g := gen{g: &loadGen{baseURL: "http://" + e.demoAddr(), client: newHTTPClient(workers), workers: workers, rec: rec}, rec: rec, done: make(chan int64, 1)}
+		g := gen{g: &loadGen{targets: []string{e.demoURL(0)}, client: newHTTPClient(workers), workers: workers, rec: rec}, rec: rec, done: make(chan int64, 1)}
 		go func() {
 			_, d := g.g.run(loadCtx, rate, next)
 			g.done <- d
@@ -109,7 +109,7 @@ func (e *env) runMemory(ctx context.Context, progress func(string)) (res memResu
 		}
 	}()
 
-	demo, worker := "http://"+e.demoDebugAddr(), "http://"+e.workerDebugAddr()
+	demo, worker := e.demoDebugURL(0), "http://"+e.workerDebugAddr()
 	saveProfile := func(name string) {
 		path := filepath.Join(e.logDir, name)
 		if err := e.download(ctx, demo+"/debug/pprof/heap?gc=1", path); err == nil {

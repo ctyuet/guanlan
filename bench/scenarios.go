@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net/http"
@@ -24,8 +25,21 @@ type env struct {
 
 func (e *env) workerAddr() string      { return "127.0.0.1:" + strconv.Itoa(e.cfg.workerPort) }
 func (e *env) workerDebugAddr() string { return "127.0.0.1:" + strconv.Itoa(e.cfg.workerPort+1) }
-func (e *env) demoAddr() string        { return "127.0.0.1:" + strconv.Itoa(e.cfg.demoPort) }
-func (e *env) demoDebugAddr() string   { return "127.0.0.1:" + strconv.Itoa(e.cfg.demoPort+1) }
+
+// 第 i 个 demo-server 的业务端口是 demoPort+2i，调试端口是再加 1。
+func (e *env) demoAddr(i int) string      { return "127.0.0.1:" + strconv.Itoa(e.cfg.demoPort+2*i) }
+func (e *env) demoDebugAddr(i int) string { return "127.0.0.1:" + strconv.Itoa(e.cfg.demoPort+2*i+1) }
+func (e *env) demoURL(i int) string       { return "http://" + e.demoAddr(i) }
+func (e *env) demoDebugURL(i int) string  { return "http://" + e.demoDebugAddr(i) }
+
+// demoURLs 返回所有 demo-server 的地址，压测流量轮流发给它们。
+func (e *env) demoURLs() []string {
+	out := make([]string, e.cfg.instances)
+	for i := range out {
+		out[i] = e.demoURL(i)
+	}
+	return out
+}
 
 func modeName(on bool) string {
 	if on {
@@ -34,9 +48,9 @@ func modeName(on bool) string {
 	return "off"
 }
 
-// startServers 启动一组新的进程：开启观澜时先起 Worker，再起 demo-server。每组都用新进程，
-// 热 key、本地缓存、模拟 DB 都从空白开始。demoArgs 追加到 demo-server 的参数后面，
-// 同名参数以后面的为准。返回的 stop 按相反顺序结束它们。
+// startServers 启动一组新的进程：开启观澜、又没有指定 -etcd 时先起本机的 Worker，再起 instances 个 demo-server。
+// 每组都用新进程，本地缓存、模拟 DB 都从空白开始；指定 -etcd 时 Worker 是外部的，热 key 状态在组与组之间保留。
+// demoArgs 追加到 demo-server 的参数后面，同名参数以后面的为准。返回的 stop 按相反顺序结束它们。
 func (e *env) startServers(ctx context.Context, on bool, tag string, demoArgs ...string) (stop func(), err error) {
 	var procs []*proc
 	stop = func() {
@@ -44,34 +58,77 @@ func (e *env) startServers(ctx context.Context, on bool, tag string, demoArgs ..
 			procs[i].stop()
 		}
 	}
-	if on {
-		w, err := startProc("worker", e.bins.worker, filepath.Join(e.logDir, tag+"-worker.log"),
-			"-addr", e.workerAddr(), "-debug-addr", e.workerDebugAddr(), "-rules", e.cfg.rulesPath)
-		if err != nil {
-			return nil, err
+	workerArgs := []string{"-etcd", e.cfg.etcd}
+	if e.cfg.etcd == "" {
+		workerArgs = []string{"-worker", e.workerAddr()}
+		if on {
+			w, err := startProc("worker", e.bins.worker, filepath.Join(e.logDir, tag+"-worker.log"),
+				"-addr", e.workerAddr(), "-debug-addr", e.workerDebugAddr(), "-rules", e.cfg.rulesPath)
+			if err != nil {
+				return nil, err
+			}
+			procs = append(procs, w)
+			if err := waitReady(ctx, w, "http://"+e.workerDebugAddr()+"/debug/stats"); err != nil {
+				stop()
+				return nil, err
+			}
 		}
-		procs = append(procs, w)
-		if err := waitReady(ctx, w, "http://"+e.workerDebugAddr()+"/debug/stats"); err != nil {
+	}
+	for i := range e.cfg.instances {
+		name := "demo"
+		if e.cfg.instances > 1 {
+			name += strconv.Itoa(i + 1)
+		}
+		args := append([]string{
+			"-addr", e.demoAddr(i), "-debug-addr", e.demoDebugAddr(i), "-redis", e.cfg.redisAddr,
+			"-guanlan", modeName(on), "-items", strconv.Itoa(e.cfg.ids),
+			"-db-delay", e.cfg.dbDelay.String(), "-capacity", strconv.Itoa(e.cfg.capacity),
+		}, workerArgs...)
+		args = append(args, demoArgs...)
+		d, err := startProc(name, e.bins.demo, filepath.Join(e.logDir, tag+"-"+name+".log"), args...)
+		if err != nil {
 			stop()
 			return nil, err
 		}
-	}
-	args := append([]string{
-		"-addr", e.demoAddr(), "-debug-addr", e.demoDebugAddr(), "-redis", e.cfg.redisAddr,
-		"-guanlan", modeName(on), "-worker", e.workerAddr(), "-items", strconv.Itoa(e.cfg.ids),
-		"-db-delay", e.cfg.dbDelay.String(), "-capacity", strconv.Itoa(e.cfg.capacity),
-	}, demoArgs...)
-	d, err := startProc("demo-server", e.bins.demo, filepath.Join(e.logDir, tag+"-demo.log"), args...)
-	if err != nil {
-		stop()
-		return nil, err
-	}
-	procs = append(procs, d)
-	if err := waitReady(ctx, d, "http://"+e.demoDebugAddr()+"/debug/stats"); err != nil {
-		stop()
-		return nil, err
+		procs = append(procs, d)
+		if err := waitReady(ctx, d, e.demoDebugURL(i)+"/debug/stats"); err != nil {
+			stop()
+			return nil, err
+		}
+		if on {
+			if err := e.waitConnected(ctx, i, 0); err != nil {
+				stop()
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
+		}
 	}
 	return stop, nil
+}
+
+// waitConnected 等第 i 个 demo-server 的 SDK 发现了 Worker 并全部连上；want 大于 0 时还要求 Worker 数等于 want。
+// 返回前最多等 10 秒。
+func (e *env) waitConnected(ctx context.Context, i, want int) error {
+	deadline := time.Now().Add(10 * time.Second)
+	var st demoStats
+	for {
+		err := e.getJSON(ctx, e.demoDebugURL(i)+"/debug/stats", &st)
+		if err == nil && st.SDK != nil && st.SDK.Workers > 0 && st.SDK.ConnectedWorkers == st.SDK.Workers &&
+			(want == 0 || st.SDK.Workers == want) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return err
+			}
+			if st.SDK == nil {
+				return errors.New("guanlan is off")
+			}
+			return fmt.Errorf("sdk sees %d workers, %d connected after 10s", st.SDK.Workers, st.SDK.ConnectedWorkers)
+		}
+		if err := sleepCtx(ctx, 50*time.Millisecond); err != nil {
+			return err
+		}
+	}
 }
 
 // demoStats 是 demo-server /debug/stats 里压测用到的字段。
@@ -93,7 +150,49 @@ type demoStats struct {
 		Evictions   uint64 `json:"evictions"`
 		Rejections  uint64 `json:"rejections"`
 		Expired     uint64 `json:"expired"`
+
+		Workers          int `json:"workers"`
+		ConnectedWorkers int `json:"connected_workers"`
 	} `json:"sdk"`
+}
+
+// allDemoStats 读取所有 demo-server 的计数并加起来；热 key 数取最大值，Worker 数取最小值。
+func (e *env) allDemoStats(ctx context.Context) (demoStats, error) {
+	var sum demoStats
+	for i := range e.cfg.instances {
+		var st demoStats
+		if err := e.getJSON(ctx, e.demoDebugURL(i)+"/debug/stats", &st); err != nil {
+			return demoStats{}, err
+		}
+		sum.add(st)
+	}
+	return sum, nil
+}
+
+func (d *demoStats) add(o demoStats) {
+	d.Requests.Get += o.Requests.Get
+	d.Requests.Put += o.Requests.Put
+	d.Layers.Local += o.Layers.Local
+	d.Layers.Redis += o.Layers.Redis
+	d.Layers.DB += o.Layers.DB
+	if o.SDK == nil {
+		return
+	}
+	if d.SDK == nil {
+		c := *o.SDK
+		d.SDK = &c
+		return
+	}
+	s := d.SDK
+	s.HotKeys = max(s.HotKeys, o.SDK.HotKeys)
+	s.Entries += o.SDK.Entries
+	s.LocalHits += o.SDK.LocalHits
+	s.LocalMisses += o.SDK.LocalMisses
+	s.Evictions += o.SDK.Evictions
+	s.Rejections += o.SDK.Rejections
+	s.Expired += o.SDK.Expired
+	s.Workers = min(s.Workers, o.SDK.Workers)
+	s.ConnectedWorkers = min(s.ConnectedWorkers, o.SDK.ConnectedWorkers)
 }
 
 func (e *env) getJSON(ctx context.Context, url string, v any) error {
@@ -138,7 +237,8 @@ type groupResult struct {
 	gets      uint64 // demo-server 处理的 GET 数
 	local     uint64 // 其中由观澜本地缓存承担的（等于 SDK 的本地命中数）
 	misses    uint64 // 热 key 本地未命中的读取数，包括 singleflight 合并后等待结果的
-	hotKeys   int    // 统计窗口结束时 SDK 的热 key 数
+	hotKeys   int    // 统计窗口结束时 SDK 的热 key 数（多个 demo-server 时取最大的）
+	workers   int    // 统计窗口结束时 SDK 看到的 Worker 数（多个 demo-server 时取最小的）
 }
 
 // invalid 返回这组作废的原因，有效时返回空字符串。有失败或丢弃，说明这组实际收到的流量和设定的不同；
@@ -186,7 +286,7 @@ func (e *env) runCompareGroup(ctx context.Context, on bool, round int) (groupRes
 	rec := newRecorder(e.cfg.conc)
 	client := newHTTPClient(e.cfg.conc)
 	defer client.CloseIdleConnections() // 这组的进程马上要结束，连接不再复用
-	gen := &loadGen{baseURL: "http://" + e.demoAddr(), client: client, workers: e.cfg.conc, rec: rec}
+	gen := &loadGen{targets: e.demoURLs(), client: client, workers: e.cfg.conc, rec: rec}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan int64, 1)
@@ -197,11 +297,11 @@ func (e *env) runCompareGroup(ctx context.Context, on bool, round int) (groupRes
 	finish := func() { cancel(); r.dropped = <-done }
 
 	snapshot := func() (int64, demoStats, error) {
-		var st demoStats
 		t, err := e.probe.totalCommands(ctx)
-		if err == nil {
-			err = e.getJSON(ctx, "http://"+e.demoDebugAddr()+"/debug/stats", &st)
+		if err != nil {
+			return 0, demoStats{}, err
 		}
+		st, err := e.allDemoStats(ctx)
 		return t, st, err
 	}
 	if err := sleepCtx(ctx, e.cfg.warmup); err != nil {
@@ -237,6 +337,7 @@ func (e *env) runCompareGroup(ctx context.Context, on bool, round int) (groupRes
 	if s1.SDK != nil && s2.SDK != nil {
 		r.misses = s2.SDK.LocalMisses - s1.SDK.LocalMisses
 		r.hotKeys = s2.SDK.HotKeys
+		r.workers = s2.SDK.Workers
 	}
 	return r, nil
 }
@@ -288,7 +389,7 @@ func (e *env) runDetect(ctx context.Context, progress func(string)) (res detectR
 	bgClient := newHTTPClient(e.cfg.conc)
 	defer bgClient.CloseIdleConnections()
 	if e.cfg.detectBgRate > 0 {
-		bg := &loadGen{baseURL: "http://" + e.demoAddr(), client: bgClient, workers: e.cfg.conc}
+		bg := &loadGen{targets: []string{e.demoURL(0)}, client: bgClient, workers: e.cfg.conc}
 		go func() {
 			_, d := bg.run(bgCtx, e.cfg.detectBgRate, zipfIDs(e.cfg.seed, e.cfg.zipfS, e.cfg.ids))
 			bgDone <- d
@@ -310,7 +411,7 @@ func (e *env) runDetect(ctx context.Context, progress func(string)) (res detectR
 	defer burstClient.CloseIdleConnections()
 	for i, id := range coldIDs(rnd, e.cfg.ids, e.cfg.detectRuns) {
 		progress(fmt.Sprintf("detect %d/%d: item:%d", i+1, e.cfg.detectRuns, id))
-		burst := &loadGen{baseURL: "http://" + e.demoAddr(), client: burstClient, workers: 32}
+		burst := &loadGen{targets: []string{e.demoURL(0)}, client: burstClient, workers: 32}
 		bctx, bcancel := context.WithTimeout(ctx, 3*time.Second)
 		bdone := make(chan struct{})
 		t0 := time.Now()
@@ -339,7 +440,7 @@ func (e *env) runDetect(ctx context.Context, progress func(string)) (res detectR
 
 // waitHotEvent 轮询 demo-server 的事件记录，直到出现 id 的判热事件，返回事件里记录的时刻。
 func (e *env) waitHotEvent(ctx context.Context, id int) (time.Time, bool) {
-	url := "http://" + e.demoDebugAddr() + "/debug/events?type=hot&key=item:" + strconv.Itoa(id)
+	url := e.demoDebugURL(0) + "/debug/events?type=hot&key=item:" + strconv.Itoa(id)
 	for {
 		var ev struct {
 			Events []struct {
