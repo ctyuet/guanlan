@@ -32,8 +32,12 @@ type DebugOptions struct {
 	Registration func() RegistrationStatus // 为 nil 表示没有注册（单机形态）
 }
 
-// RuntimeStats 是 Go 运行时的内存与协程数据。
+// RuntimeStats 是 Go 运行时的 CPU、内存与协程数据。
 type RuntimeStats struct {
+	// GOMAXPROCS 是同时执行 Go 代码的线程数上限。Go 1.25 起在容器里按 CPU 限制自动设置，
+	// 用来确认 docker-compose 里的单核限制生效了。
+	GOMAXPROCS     int    `json:"gomaxprocs"`
+	NumCPU         int    `json:"num_cpu"` // 进程可以使用的 CPU 数（受 cpuset 限制）
 	Goroutines     int    `json:"goroutines"`
 	HeapAllocBytes uint64 `json:"heap_alloc_bytes"` // 堆上存活对象占用的字节数
 	HeapInuseBytes uint64 `json:"heap_inuse_bytes"`
@@ -90,6 +94,8 @@ func readRuntimeStats() RuntimeStats {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	return RuntimeStats{
+		GOMAXPROCS:     runtime.GOMAXPROCS(0),
+		NumCPU:         runtime.NumCPU(),
 		Goroutines:     runtime.NumGoroutine(),
 		HeapAllocBytes: m.HeapAlloc,
 		HeapInuseBytes: m.HeapInuse,

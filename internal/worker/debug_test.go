@@ -41,7 +41,7 @@ func TestDebugStats(t *testing.T) {
 	if d.Windows != 1 || d.HotKeys != 1 || d.Detected != 1 || d.CountedKeys != 1 || d.IgnoredKeys != 1 {
 		t.Fatalf("detector stats = %+v", d)
 	}
-	if st.Runtime.Goroutines == 0 || st.Runtime.HeapAllocBytes == 0 || st.StartedAt.IsZero() {
+	if st.Runtime.Goroutines == 0 || st.Runtime.HeapAllocBytes == 0 || st.Runtime.GOMAXPROCS == 0 || st.Runtime.NumCPU == 0 || st.StartedAt.IsZero() {
 		t.Fatalf("stats = %+v", st)
 	}
 	for _, field := range []string{`"sessions"`, `"reported_keys"`, `"counted_keys"`, `"heap_alloc_bytes"`} {
