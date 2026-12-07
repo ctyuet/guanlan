@@ -1,0 +1,29 @@
+# 观澜 Worker 的部署：每台机器运行一个 Worker，注册到已有的 etcd，SDK 通过 etcd 发现它。
+# 要几个 Worker，就在几台机器上各部署一份。配置都在 .env 里，见 .env.example 和 README.md。
+#
+# Worker 程序不打进镜像：make build-linux 编译出的单个静态程序放到本目录，只读挂载进 alpine 容器。
+
+name: guanlan-worker
+
+services:
+  worker:
+    image: alpine:3.20
+    container_name: ${CONTAINER_NAME:-guanlan-worker}
+    # host 网络：Worker 直接监听本机端口，登记到 etcd 的就是 HOST_IP:WORKER_PORT。
+    network_mode: host
+    restart: unless-stopped
+    # docker stop 先发 SIGTERM：Worker 撤销注册、等 SDK 切换走、再优雅关闭。超过这个时间才强制结束。
+    stop_grace_period: 20s
+    volumes:
+      - ./guanlan-worker:/guanlan-worker:ro
+      - ./rules.json:/rules.json:ro
+    # 数组（exec）形式：Worker 是容器的 1 号进程，docker stop 的 SIGTERM 直接送到它。
+    command:
+      - /guanlan-worker
+      - -addr=:${WORKER_PORT:-7700}
+      - -debug-addr=${DEBUG_ADDR-127.0.0.1:7701}
+      - -rules=/rules.json
+      - -etcd=${ETCD_ENDPOINTS:?在 .env 里设置 ETCD_ENDPOINTS}
+      - -etcd-prefix=${ETCD_PREFIX:-/guanlan/workers/}
+      - -lease-ttl=${LEASE_TTL:-5s}
+      - -advertise=${HOST_IP:?在 .env 里设置 HOST_IP}:${WORKER_PORT:-7700}

@@ -1,0 +1,78 @@
+# 观澜的开发测试环境：压测、故障注入用。生产部署见 deploy/worker。
+# 一台 Linux 主机上运行 Redis、etcd 和若干 Worker；SDK、演示服务和压测器在别的机器上，通过 HOST_IP 访问。
+#
+# CPU 按 4 核编排：Redis 和 etcd 用 CPU 0-1，每个 Worker 独占一个核（最多 1 核），测吞吐时互不干扰。
+# Go 1.25 按容器的 CPU 限制设置 GOMAXPROCS，/debug/stats 的 runtime.gomaxprocs 能看到。
+# 所有服务用 host 网络，端口直接开在主机上。
+#
+# Worker 程序不打进镜像：make build-linux 编译好放到本目录，只读挂载进 alpine 容器。
+
+name: guanlan
+
+x-worker: &worker
+  image: alpine:3.20
+  network_mode: host
+  # 不自动重启：故障注入（docker kill）之后，什么时候拉起来由压测控制，这样才能测“重新加入”。
+  restart: "no"
+  cpus: 1
+  # docker stop 先发 SIGTERM，Worker 撤销注册、等 1 秒、再优雅关闭，最多十来秒；超过这个时间才强制结束。
+  stop_grace_period: 20s
+  volumes:
+    - ./guanlan-worker:/guanlan-worker:ro
+    - ./rules.json:/rules.json:ro
+  depends_on:
+    etcd:
+      condition: service_healthy
+
+services:
+  redis:
+    image: redis:7.4
+    container_name: guanlan-redis
+    network_mode: host
+    restart: unless-stopped
+    cpuset: "0-1"
+    # 关闭持久化：压测数据不需要落盘，定期 RDB 快照的 fork 也会给延迟带来干扰。
+    command: ["redis-server", "--port", "6379", "--protected-mode", "no", "--save", "", "--appendonly", "no"]
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.6.14
+    container_name: guanlan-etcd
+    network_mode: host
+    restart: unless-stopped
+    cpuset: "0-1"
+    command:
+      - /usr/local/bin/etcd
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://${HOST_IP:?在 .env 里设置 HOST_IP，见 .env.example}:2379
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/etcdctl", "--endpoints=http://127.0.0.1:2379", "endpoint", "health"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  # 每个 Worker 一个服务：端口、调试端口、cpuset 各不相同。要加 Worker 就照着再写一个。
+  # 命令是数组（exec）形式，docker stop 的 SIGTERM 直接送到 Worker。
+  worker-1:
+    <<: *worker
+    container_name: guanlan-worker-1
+    cpuset: "2"
+    command:
+      - /guanlan-worker
+      - -addr=:7700
+      - -debug-addr=:7701
+      - -rules=/rules.json
+      - -etcd=127.0.0.1:2379
+      - -advertise=${HOST_IP:?在 .env 里设置 HOST_IP，见 .env.example}:7700
+
+  worker-2:
+    <<: *worker
+    container_name: guanlan-worker-2
+    cpuset: "3"
+    command:
+      - /guanlan-worker
+      - -addr=:7710
+      - -debug-addr=:7711
+      - -rules=/rules.json
+      - -etcd=127.0.0.1:2379
+      - -advertise=${HOST_IP:?在 .env 里设置 HOST_IP，见 .env.example}:7710
