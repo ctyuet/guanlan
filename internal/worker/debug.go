@@ -36,14 +36,17 @@ type DebugOptions struct {
 type RuntimeStats struct {
 	// GOMAXPROCS 是同时执行 Go 代码的线程数上限。Go 1.25 起在容器里按 CPU 限制自动设置，
 	// 用来确认 docker-compose 里的单核限制生效了。
-	GOMAXPROCS     int    `json:"gomaxprocs"`
-	NumCPU         int    `json:"num_cpu"` // 进程可以使用的 CPU 数（受 cpuset 限制）
-	Goroutines     int    `json:"goroutines"`
-	HeapAllocBytes uint64 `json:"heap_alloc_bytes"` // 堆上存活对象占用的字节数
-	HeapInuseBytes uint64 `json:"heap_inuse_bytes"`
-	HeapObjects    uint64 `json:"heap_objects"`
-	SysBytes       uint64 `json:"sys_bytes"` // 从操作系统拿到的内存总量
-	NumGC          uint32 `json:"num_gc"`
+	GOMAXPROCS int `json:"gomaxprocs"`
+	NumCPU     int `json:"num_cpu"` // 进程可以使用的 CPU 数（受 cpuset 限制）
+	// CPUSeconds 是进程启动以来占用的 CPU 时间（用户态加内核态）。两次采样的差值除以经过的时间，
+	// 就是这段时间平均用了几个核，压测时用来判断 Worker 是否已经跑满。取不到时为 0。
+	CPUSeconds     float64 `json:"cpu_seconds"`
+	Goroutines     int     `json:"goroutines"`
+	HeapAllocBytes uint64  `json:"heap_alloc_bytes"` // 堆上存活对象占用的字节数
+	HeapInuseBytes uint64  `json:"heap_inuse_bytes"`
+	HeapObjects    uint64  `json:"heap_objects"`
+	SysBytes       uint64  `json:"sys_bytes"` // 从操作系统拿到的内存总量
+	NumGC          uint32  `json:"num_gc"`
 }
 
 // DebugHotKeys 是 /debug/hotkeys 的响应。
@@ -55,7 +58,7 @@ type DebugHotKeys struct {
 
 // DebugHandler 返回 Worker 的调试接口。它应该挂在单独的端口上，不和 gRPC 端口混用。
 //
-//	GET /debug/stats            版本、连接数、上报量、窗口数、热 key 数、判热与续期次数、注册与自检状态、内存占用
+//	GET /debug/stats            版本、连接数、上报量、窗口数、热 key 数、判热与续期次数、注册与自检状态、CPU 时间与内存占用
 //	GET /debug/hotkeys          当前未过期的热 key 及判热时刻；?app=demo 只返回一个应用的
 //	    /debug/pprof/...        Go 运行时性能分析（net/http/pprof）
 //
@@ -96,6 +99,7 @@ func readRuntimeStats() RuntimeStats {
 	return RuntimeStats{
 		GOMAXPROCS:     runtime.GOMAXPROCS(0),
 		NumCPU:         runtime.NumCPU(),
+		CPUSeconds:     processCPUSeconds(),
 		Goroutines:     runtime.NumGoroutine(),
 		HeapAllocBytes: m.HeapAlloc,
 		HeapInuseBytes: m.HeapInuse,
