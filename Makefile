@@ -38,8 +38,16 @@ PROTO_FILES := $(wildcard $(PROTO_DIR)/*.proto)
 # 根目录的 ./... 不包含嵌套模块，所以 test 和 vet 要对它们逐个再跑一遍（go -C 需要 Go 1.21+）。
 SUBMODULES := examples bench
 
+# 虚拟机里跑的 Linux 版 Worker 在本机交叉编译，产物在 dist/，手动拷进虚拟机。
+# 版本号写进程序（/debug/stats 和启动日志），压测前可以核对虚拟机里跑的是不是这一版。
+# 改动未提交时版本号带 -dirty。
+DIST_DIR      := dist
+LINUX_ARCH    ?= amd64
+VERSION       := $(shell git describe --tags --always --dirty 2>/dev/null || echo unknown)
+LINUX_LDFLAGS := -s -w -X main.version=$(VERSION)
+
 .DEFAULT_GOAL := help
-.PHONY: help tools proto test vet bench clean
+.PHONY: help tools proto test vet bench build-linux clean
 
 help:
 	@echo "Targets:"
@@ -48,7 +56,8 @@ help:
 	@echo "  make test    go test -race for the SDK and $(SUBMODULES) (needs gcc, see top of Makefile)"
 	@echo "  make vet     go vet for the SDK and $(SUBMODULES)"
 	@echo "  make bench   run all benchmarks with -benchmem"
-	@echo "  make clean   remove ./$(BIN_DIR) and coverage output"
+	@echo "  make build-linux  cross-compile the Worker for Linux into ./$(DIST_DIR) (version $(VERSION))"
+	@echo "  make clean   remove ./$(BIN_DIR), ./$(DIST_DIR) and coverage output"
 
 tools: $(PROTOC_GEN_GO) $(PROTOC_GEN_GO_GRPC)
 
@@ -88,5 +97,10 @@ vet:
 bench:
 	go test -run '^$$' -bench . -benchmem ./...
 
+# CGO_ENABLED=0：静态链接，不依赖系统的 C 库，任何 Linux 镜像（包括 alpine）里都能直接运行。
+build-linux:
+	GOOS=linux GOARCH=$(LINUX_ARCH) CGO_ENABLED=0 go build -trimpath -ldflags '$(LINUX_LDFLAGS)' -o $(DIST_DIR)/guanlan-worker ./cmd/worker
+	@echo "built $(DIST_DIR)/guanlan-worker ($(VERSION), linux/$(LINUX_ARCH))"
+
 clean:
-	rm -rf $(BIN_DIR) coverage.out
+	rm -rf $(BIN_DIR) $(DIST_DIR) coverage.out

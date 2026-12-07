@@ -114,6 +114,13 @@ func TestParseFlags(t *testing.T) {
 	if err != nil || fmt.Sprint(c.workers) != "[a:1 b:2]" {
 		t.Fatalf("worker list = %v, %v", c.workers, err)
 	}
+	c, err = parseFlags([]string{"-etcd", "e1:2379,e2:2379", "-etcd-prefix", "/p/"})
+	if err != nil || fmt.Sprint(c.etcd) != "[e1:2379 e2:2379]" || len(c.workers) != 0 || c.etcdPfx != "/p/" {
+		t.Fatalf("with -etcd: etcd = %v, workers = %v, prefix = %q, err = %v; want etcd only", c.etcd, c.workers, c.etcdPfx, err)
+	}
+	if _, err := parseFlags([]string{"-etcd", "e1:2379", "-worker", "a:1"}); err == nil {
+		t.Error("parseFlags accepted both -etcd and -worker")
+	}
 	if c, err := parseFlags([]string{"-eviction", "reject"}); err != nil || c.evict {
 		t.Fatalf("-eviction reject = %+v, %v", c, err)
 	}

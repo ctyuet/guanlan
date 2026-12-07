@@ -118,6 +118,7 @@ v0.2，单 Worker 部署。
 make test   # go test -race，覆盖 SDK、examples、bench 三个模块；-race 需要 gcc（Windows 上用 MinGW-w64）
 make vet
 make proto  # 修改 api/proto/guanlan.proto 之后重新生成代码，需要 protoc
+make build-linux  # 交叉编译 Linux 版 Worker 到 dist/，版本号（git describe）写进程序
 ```
 
 `etcd/` 子包的测试要连真实的 etcd：设置环境变量 `GUANLAN_ETCD`（例如 `127.0.0.1:2379`，多个地址用逗号分隔）后才会运行，没有设置时跳过。测试只读写 `/guanlan-test/` 下的 key，结束时删除。

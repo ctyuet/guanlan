@@ -10,11 +10,26 @@ import (
 
 // DebugStats 是 /debug/stats 的响应。
 type DebugStats struct {
-	Time      time.Time     `json:"time"`
-	StartedAt time.Time     `json:"started_at"`
-	Server    Stats         `json:"server"`
-	Detector  DetectorStats `json:"detector"`
-	Runtime   RuntimeStats  `json:"runtime"`
+	Time         time.Time           `json:"time"`
+	StartedAt    time.Time           `json:"started_at"`
+	Version      string              `json:"version,omitempty"`
+	Server       Stats               `json:"server"`
+	Detector     DetectorStats       `json:"detector"`
+	Registration *RegistrationStatus `json:"registration,omitempty"` // 只在注册到 etcd 时出现
+	Runtime      RuntimeStats        `json:"runtime"`
+}
+
+// RegistrationStatus 是 Worker 在节点发现里的注册状态。
+type RegistrationStatus struct {
+	Key        string          `json:"key"`
+	Registered bool            `json:"registered"` // 租约当前有效
+	SelfCheck  *SelfCheckStats `json:"self_check,omitempty"`
+}
+
+// DebugOptions 是调试接口的可选内容。
+type DebugOptions struct {
+	Version      string                    // 程序版本，例如 git describe 的结果
+	Registration func() RegistrationStatus // 为 nil 表示没有注册（单机形态）
 }
 
 // RuntimeStats 是 Go 运行时的内存与协程数据。
@@ -36,22 +51,28 @@ type DebugHotKeys struct {
 
 // DebugHandler 返回 Worker 的调试接口。它应该挂在单独的端口上，不和 gRPC 端口混用。
 //
-//	GET /debug/stats            连接数、上报量、窗口数、热 key 数、判热与续期次数、内存占用
+//	GET /debug/stats            版本、连接数、上报量、窗口数、热 key 数、判热与续期次数、注册与自检状态、内存占用
 //	GET /debug/hotkeys          当前未过期的热 key 及判热时刻；?app=demo 只返回一个应用的
 //	    /debug/pprof/...        Go 运行时性能分析（net/http/pprof）
 //
 // 压测工具在接入 Prometheus（v1.0）之前直接读取这些数据。
-func DebugHandler(srv *Server, det *Detector) http.Handler {
+func DebugHandler(srv *Server, det *Detector, opts DebugOptions) http.Handler {
 	startedAt := time.Now()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /debug/stats", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, DebugStats{
+		st := DebugStats{
 			Time:      time.Now(),
 			StartedAt: startedAt,
+			Version:   opts.Version,
 			Server:    srv.Stats(),
 			Detector:  det.Stats(),
 			Runtime:   readRuntimeStats(),
-		})
+		}
+		if opts.Registration != nil {
+			reg := opts.Registration()
+			st.Registration = &reg
+		}
+		writeJSON(w, st)
 	})
 	mux.HandleFunc("GET /debug/hotkeys", func(w http.ResponseWriter, r *http.Request) {
 		keys := det.HotKeyList(r.URL.Query().Get("app"))

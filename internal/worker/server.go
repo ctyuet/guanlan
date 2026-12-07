@@ -157,7 +157,11 @@ func (s *Server) Channel(stream guanlanpb.Guanlan_ChannelServer) error {
 	}
 
 	log := s.logger.With("app", sess.app, "instance", sess.instanceID)
-	log.Info("sdk connected", "hot_keys_synced", len(hot))
+	level := slog.LevelInfo
+	if sess.app == SelfCheckApp {
+		level = slog.LevelDebug // 自检每隔几秒连一次，不刷屏
+	}
+	log.Log(sess.ctx, level, "sdk connected", "hot_keys_synced", len(hot))
 
 	go s.recvLoop(stream, sess)
 	err = sess.sendLoop(stream)
@@ -165,7 +169,7 @@ func (s *Server) Channel(stream guanlanpb.Guanlan_ChannelServer) error {
 	if errors.Is(err, errSlowConsumer) {
 		s.slowDisconnect.Add(1)
 	}
-	log.Info("sdk disconnected", "reason", err, "duration", time.Since(sess.connectedAt).Round(time.Millisecond))
+	log.Log(sess.ctx, level, "sdk disconnected", "reason", err, "duration", time.Since(sess.connectedAt).Round(time.Millisecond))
 	return toStatus(err)
 }
 
@@ -265,12 +269,15 @@ func (s *Server) Broadcast(app string, msg *guanlanpb.ServerMessage) int {
 	return n
 }
 
-// Sessions 返回当前所有连接的快照。
+// Sessions 返回当前所有连接的快照，不包括自检连接。
 func (s *Server) Sessions() []SessionInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []SessionInfo
-	for _, set := range s.apps {
+	for app, set := range s.apps {
+		if app == SelfCheckApp {
+			continue
+		}
 		for sess := range set {
 			out = append(out, SessionInfo{App: sess.app, InstanceID: sess.instanceID, ConnectedAt: sess.connectedAt})
 		}
@@ -282,8 +289,10 @@ func (s *Server) Sessions() []SessionInfo {
 func (s *Server) Stats() Stats {
 	s.mu.Lock()
 	n := 0
-	for _, set := range s.apps {
-		n += len(set)
+	for app, set := range s.apps {
+		if app != SelfCheckApp {
+			n += len(set)
+		}
 	}
 	s.mu.Unlock()
 	return Stats{

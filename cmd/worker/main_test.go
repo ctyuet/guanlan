@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -12,14 +14,18 @@ import (
 	"testing"
 	"time"
 
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/goleak"
+	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	guanlanpb "github.com/ctyuet/guanlan/api/proto"
+	guanlanetcd "github.com/ctyuet/guanlan/etcd"
 	"github.com/ctyuet/guanlan/internal/registry"
+	"github.com/ctyuet/guanlan/internal/worker"
 )
 
 // TestMain 在所有测试结束后检查有没有遗留的协程。
@@ -211,6 +217,10 @@ type fakeRegistration struct {
 	closedAt time.Time
 }
 
+func (r *fakeRegistration) Status() worker.RegistrationStatus {
+	return worker.RegistrationStatus{Key: "/fake/worker", Registered: true}
+}
+
 func (r *fakeRegistration) Close(context.Context) error {
 	r.closedAt = time.Now()
 	close(r.closed)
@@ -226,7 +236,7 @@ func TestShutdownDeregistersFirst(t *testing.T) {
 		rules:           []registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: 500, HotTTLMs: 60_000, ValueTTLMs: 10_000}},
 		shutdownTimeout: shutdownTimeout,
 		deregisterWait:  wait,
-		register: func() (registration, error) {
+		register: func(net.Addr) (registration, error) {
 			close(registered)
 			return reg, nil
 		},
@@ -283,5 +293,92 @@ func TestAdvertiseAddr(t *testing.T) {
 		if got != c.want || (err != nil) != c.wantErr {
 			t.Errorf("advertiseAddr(%q, %q) = %q, %v; want %q, error %v", c.advertise, c.listen, got, err, c.want, c.wantErr)
 		}
+	}
+}
+
+func TestBuildVersion(t *testing.T) {
+	old := version
+	t.Cleanup(func() { version = old })
+	version = "v0.3.0-1-gabc"
+	if got := buildVersion(); got != "v0.3.0-1-gabc" {
+		t.Fatalf("buildVersion() = %q, want the -ldflags value", got)
+	}
+	version = ""
+	if got := buildVersion(); got == "" {
+		t.Fatal("buildVersion() is empty without -ldflags")
+	}
+}
+
+// TestRunWithEtcd 用真实的 etcd 走一遍：启动后注册，续约前的自检在跑，调试接口能看到注册状态；
+// 关闭时先撤销注册，key 立即从 etcd 删除。没有设置 GUANLAN_ETCD 时跳过。
+func TestRunWithEtcd(t *testing.T) {
+	endpoints := os.Getenv("GUANLAN_ETCD")
+	if endpoints == "" {
+		t.Skip("GUANLAN_ETCD is not set; skipping tests that need a real etcd")
+	}
+	cli, err := clientv3.New(clientv3.Config{Endpoints: strings.Split(endpoints, ","), DialTimeout: 3 * time.Second, Logger: zap.NewNop()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	prefix := fmt.Sprintf("/guanlan-test/%s-%d/", t.Name(), time.Now().UnixNano())
+
+	cfg := config{
+		shutdownTimeout: shutdownTimeout,
+		deregisterWait:  100 * time.Millisecond,
+		version:         "test-version",
+		register: func(listen net.Addr) (registration, error) {
+			return registerEtcd(cli, listen.String(), listen, guanlanetcd.WithPrefix(prefix),
+				guanlanetcd.WithTTL(2*time.Second), guanlanetcd.WithLogger(slog.New(slog.DiscardHandler)))
+		},
+	}
+	addr, debugAddr, stop, runErr := startRunConfig(t, cfg, true)
+	keyCount := func() int64 {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		resp, err := cli.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithCountOnly())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.Count
+	}
+
+	hc := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	var st worker.DebugStats
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := hc.Get("http://" + debugAddr + "/debug/stats")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = json.NewDecoder(resp.Body).Decode(&st)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := st.Registration; r != nil && r.Registered && r.SelfCheck != nil && r.SelfCheck.Checks >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker not registered with passing self checks: %+v, self check %+v", st.Registration, st.Registration.SelfCheck)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if st.Version != "test-version" || st.Registration.Key != prefix+addr || !st.Registration.SelfCheck.LastSucceeded {
+		t.Fatalf("debug stats: version %q, registration %+v, self check %+v", st.Version, st.Registration, st.Registration.SelfCheck)
+	}
+	if st.Server.Sessions != 0 {
+		t.Fatalf("sessions = %d, want self checks not to be counted", st.Server.Sessions)
+	}
+	if n := keyCount(); n != 1 {
+		t.Fatalf("%d keys under %s, want 1", n, prefix)
+	}
+
+	stop()
+	if err := <-runErr; err != nil {
+		t.Fatalf("run returned %v", err)
+	}
+	if n := keyCount(); n != 0 {
+		t.Fatalf("%d keys left under %s after shutdown, want 0", n, prefix)
 	}
 }

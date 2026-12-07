@@ -12,6 +12,10 @@
 //	go run ./cmd/worker -addr :7700 -rules examples/rules.json -etcd 127.0.0.1:2379 -advertise 127.0.0.1:7700
 //
 // 收到 Ctrl+C 或 SIGTERM（docker stop）时先撤销注册，等 -deregister-wait 让 SDK 切换到其他 Worker，再关闭。
+// 每次续约前先自检：通过本机回环地址连接自己的 gRPC 端口走一遍连接流程，不通就不续约，
+// 进程还在、但已经无法服务的 Worker 会在租约 TTL 后被摘除。
+//
+// 版本号在 /debug/stats 和启动日志里，make build-linux 编译时写入 git describe 的结果。
 package main
 
 import (
@@ -24,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -52,6 +57,7 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	logger.Info("worker starting", "version", buildVersion())
 
 	// Windows 上 Ctrl+C 是 os.Interrupt；容器里 docker stop 发送的是 SIGTERM。
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -74,7 +80,7 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	cfg := config{rules: rules, shutdownTimeout: *shutdownTimeout, deregisterWait: *deregisterWait}
+	cfg := config{rules: rules, shutdownTimeout: *shutdownTimeout, deregisterWait: *deregisterWait, version: buildVersion()}
 	if *etcdAddrs != "" {
 		self, err := advertiseAddr(*advertise, *addr)
 		if err != nil {
@@ -91,8 +97,8 @@ func main() {
 			os.Exit(1)
 		}
 		defer cli.Close()
-		cfg.register = func() (registration, error) {
-			return guanlanetcd.Register(cli, self, guanlanetcd.WithPrefix(*etcdPrefix),
+		cfg.register = func(listen net.Addr) (registration, error) {
+			return registerEtcd(cli, self, listen, guanlanetcd.WithPrefix(*etcdPrefix),
 				guanlanetcd.WithTTL(*leaseTTL), guanlanetcd.WithLogger(logger))
 		}
 	}
@@ -117,18 +123,86 @@ func advertiseAddr(advertise, listen string) (string, error) {
 	return listen, nil
 }
 
+// version 由编译参数写入：-ldflags "-X main.version=..."，见 Makefile 的 build-linux。
+var version string
+
+// buildVersion 返回程序版本：编译时写入的 version；没有写入时用 Go 自动记录的 git 提交（改动未提交时加 -dirty）。
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	var rev string
+	var dirty bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return "dev" // go run 或 go test，不记录提交
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if dirty {
+		rev += "-dirty"
+	}
+	return rev
+}
+
 // registration 是 Worker 在节点发现里的注册，关闭时撤销。
 type registration interface {
 	Close(ctx context.Context) error
+	Status() worker.RegistrationStatus
+}
+
+// etcdRegistration 是注册到 etcd 的 Worker，每次续约前先自检。
+type etcdRegistration struct {
+	reg     *guanlanetcd.Registration
+	checker *worker.SelfChecker
+}
+
+// registerEtcd 把 self 注册到 etcd，续约前通过 listen 的本机回环地址自检。
+func registerEtcd(cli *clientv3.Client, self string, listen net.Addr, opts ...guanlanetcd.Option) (*etcdRegistration, error) {
+	checker, err := worker.NewSelfChecker(worker.LoopbackAddr(listen))
+	if err != nil {
+		return nil, err
+	}
+	reg, err := guanlanetcd.Register(cli, self, append(opts, guanlanetcd.WithHealthCheck(checker.Check))...)
+	if err != nil {
+		checker.Close()
+		return nil, err
+	}
+	return &etcdRegistration{reg: reg, checker: checker}, nil
+}
+
+func (r *etcdRegistration) Close(ctx context.Context) error {
+	err := r.reg.Close(ctx) // 先停止续约，自检连接才能关闭
+	r.checker.Close()
+	return err
+}
+
+func (r *etcdRegistration) Status() worker.RegistrationStatus {
+	st := r.checker.Stats()
+	return worker.RegistrationStatus{Key: r.reg.Key(), Registered: r.reg.Registered(), SelfCheck: &st}
 }
 
 type config struct {
 	rules           []registry.Rule
 	shutdownTimeout time.Duration
-	// register 在 gRPC 开始服务之后调用，把 Worker 注册到节点发现。nil 表示不注册（单机形态）。
-	register func() (registration, error)
+	// register 在 gRPC 开始服务之后调用，把 Worker 注册到节点发现；listen 是 gRPC 实际监听的地址，自检用。
+	// nil 表示不注册（单机形态）。
+	register func(listen net.Addr) (registration, error)
 	// deregisterWait 是撤销注册之后、关闭 gRPC 之前的等待：SDK 还没切换走时发来的计数照常处理。
 	deregisterWait time.Duration
+	version        string // 显示在 /debug/stats 里
 }
 
 // run 在 lis 上提供 gRPC 服务、在 debugLis 上提供调试接口（为 nil 时不开启），直到 ctx 结束后优雅关闭。
@@ -158,8 +232,21 @@ func run(ctx context.Context, logger *slog.Logger, lis, debugLis net.Listener, c
 	go func() { serveErr <- gs.Serve(lis) }()
 	logger.Info("worker listening", "addr", lis.Addr().String())
 
+	var reg registration
+	if cfg.register != nil {
+		if reg, err = cfg.register(lis.Addr()); err != nil {
+			gs.Stop()
+			<-serveErr
+			return fmt.Errorf("register: %w", err)
+		}
+	}
+
 	if debugLis != nil {
-		hs := &http.Server{Handler: worker.DebugHandler(srv, detector), ReadHeaderTimeout: 5 * time.Second}
+		opts := worker.DebugOptions{Version: cfg.version}
+		if reg != nil {
+			opts.Registration = reg.Status
+		}
+		hs := &http.Server{Handler: worker.DebugHandler(srv, detector, opts), ReadHeaderTimeout: 5 * time.Second}
 		debugDone := make(chan struct{})
 		go func() {
 			defer close(debugDone)
@@ -173,15 +260,6 @@ func run(ctx context.Context, logger *slog.Logger, lis, debugLis net.Listener, c
 			hs.Close() // 调试请求不需要优雅结束
 			<-debugDone
 		}()
-	}
-
-	var reg registration
-	if cfg.register != nil {
-		if reg, err = cfg.register(); err != nil {
-			gs.Stop()
-			<-serveErr
-			return fmt.Errorf("register: %w", err)
-		}
 	}
 
 	select {

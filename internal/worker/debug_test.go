@@ -29,7 +29,7 @@ func decode[T any](t *testing.T, body string) T {
 func TestDebugStats(t *testing.T) {
 	td := newTestDetector()
 	srv := NewServer(Config{Logger: discardLogger, Handler: td})
-	h := DebugHandler(srv, td.Detector)
+	h := DebugHandler(srv, td.Detector, DebugOptions{})
 	td.OnReport(report("demo", "item:1", 600, "user:1", 5))
 
 	code, body := get(t, h, http.MethodGet, "/debug/stats")
@@ -53,7 +53,7 @@ func TestDebugStats(t *testing.T) {
 
 func TestDebugHotKeys(t *testing.T) {
 	td := newTestDetector()
-	h := DebugHandler(NewServer(Config{Logger: discardLogger}), td.Detector)
+	h := DebugHandler(NewServer(Config{Logger: discardLogger}), td.Detector, DebugOptions{})
 	t0 := td.now()
 	td.OnReport(report("demo", "item:1", 600))
 	td.OnReport(report("other", "item:9", 600))
@@ -80,7 +80,7 @@ func TestDebugHotKeys(t *testing.T) {
 }
 
 func TestDebugRoutes(t *testing.T) {
-	h := DebugHandler(NewServer(Config{Logger: discardLogger}), newTestDetector().Detector)
+	h := DebugHandler(NewServer(Config{Logger: discardLogger}), newTestDetector().Detector, DebugOptions{})
 	if code, _ := get(t, h, http.MethodPost, "/debug/stats"); code != http.StatusMethodNotAllowed {
 		t.Errorf("POST /debug/stats = %d, want 405", code)
 	}

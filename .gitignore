@@ -1,7 +1,8 @@
 .idea/
 
-# 编译产物（make tools 安装的插件在 bin/）
+# 编译产物（make tools 安装的插件在 bin/，make build-linux 的 Linux 版 Worker 在 dist/）
 /bin/
+/dist/
 *.exe
 *.test
 

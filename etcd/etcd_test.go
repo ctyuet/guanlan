@@ -310,3 +310,64 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// stuckHandler 在 stuck 时让新连接的全量下发卡住，模拟 Worker 的判热模块死锁（“假死”）。
+type stuckHandler struct {
+	stuck   atomic.Bool
+	release chan struct{}
+}
+
+func (h *stuckHandler) OnReport(string, []*guanlanpb.KeyCount) {}
+
+func (h *stuckHandler) HotKeys(string) []*guanlanpb.HotKey {
+	if h.stuck.Load() {
+		<-h.release
+	}
+	return nil
+}
+
+// TestStuckWorkerIsRemoved 验证假死退化为宕机：Worker 进程还在、租约本可以续，但 gRPC 处理卡住了；
+// 续约前的自检失败，租约过期后 SDK 把它摘除。恢复之后自检通过，重新注册。
+func TestStuckWorkerIsRemoved(t *testing.T) {
+	cli, prefix := testClient(t)
+	h := &stuckHandler{release: make(chan struct{})}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := worker.NewServer(worker.Config{Logger: discardLogger, Handler: h})
+	gs := grpc.NewServer(worker.ServerOptions()...)
+	guanlanpb.RegisterGuanlanServer(gs, srv)
+	go gs.Serve(lis)
+	defer func() {
+		srv.Close()
+		gs.Stop()
+	}()
+	checker, err := worker.NewSelfChecker(worker.LoopbackAddr(lis.Addr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer checker.Close()
+
+	ch := watch(t, cli, prefix)
+	expectPush(t, ch, 3*time.Second)
+	r, err := Register(cli, lis.Addr().String(), WithPrefix(prefix), WithTTL(2*time.Second),
+		WithHealthCheck(checker.Check), WithLogger(discardLogger))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close(context.Background())
+	expectPush(t, ch, 3*time.Second, lis.Addr().String())
+
+	h.stuck.Store(true)
+	start := time.Now()
+	expectPush(t, ch, 5*time.Second)
+	t.Logf("stuck worker removed %v after it got stuck", time.Since(start).Round(time.Millisecond))
+	if st := checker.Stats(); st.Failures == 0 {
+		t.Fatalf("self check stats = %+v, want failures", st)
+	}
+
+	h.stuck.Store(false)
+	close(h.release) // 放走卡住的自检连接
+	expectPush(t, ch, 3*time.Second, lis.Addr().String())
+}

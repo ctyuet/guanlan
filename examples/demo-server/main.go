@@ -3,6 +3,10 @@
 //
 //	go -C examples run ./demo-server -redis 127.0.0.1:6379 -worker 127.0.0.1:7700 -guanlan on
 //
+// 多 Worker 部署时用 -etcd 代替 -worker，通过 etcd 发现 Worker（Worker 要带 -etcd 启动）：
+//
+//	go -C examples run ./demo-server -redis 127.0.0.1:6379 -etcd 127.0.0.1:2379
+//
 // examples 是单独的 Go 模块，所以在仓库根目录用 go -C examples 运行，或者先进入 examples 目录。
 //
 // 读取：观澜本地缓存（只缓存热 key）→ Redis → 模拟 DB（内存 map，每次查询人为延迟 -db-delay）。
@@ -35,8 +39,11 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
 
 	"github.com/ctyuet/guanlan"
+	guanlanetcd "github.com/ctyuet/guanlan/etcd"
 )
 
 type config struct {
@@ -47,6 +54,8 @@ type config struct {
 	guanlan   bool
 	app       string
 	workers   []string
+	etcd      []string // 不为空时通过 etcd 发现 Worker，不用 workers
+	etcdPfx   string
 	items     int
 	dbDelay   time.Duration
 	capacity  int
@@ -57,7 +66,7 @@ type config struct {
 func parseFlags(args []string) (config, error) {
 	fs := flag.NewFlagSet("demo-server", flag.ContinueOnError)
 	var c config
-	var mode, workers, eviction string
+	var mode, workers, etcdAddrs, eviction string
 	fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "业务 HTTP 监听地址")
 	fs.StringVar(&c.debugAddr, "debug-addr", "127.0.0.1:8081", "调试接口的 HTTP 监听地址，为空则不开启")
 	fs.StringVar(&c.redisAddr, "redis", "127.0.0.1:6379", "Redis 地址")
@@ -65,6 +74,8 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&mode, "guanlan", "on", "是否开启观澜：on 或 off（对照组）")
 	fs.StringVar(&c.app, "app", "demo", "观澜的应用名，要和 Worker 规则里的 app 一致")
 	fs.StringVar(&workers, "worker", "127.0.0.1:7700", "Worker 的 gRPC 地址，多个用逗号分隔")
+	fs.StringVar(&etcdAddrs, "etcd", "", "etcd 地址，多个用逗号分隔；指定后通过 etcd 发现 Worker，不能和 -worker 同时使用")
+	fs.StringVar(&c.etcdPfx, "etcd-prefix", guanlanetcd.DefaultPrefix, "Worker 注册用的 key 前缀，和 Worker 的 -etcd-prefix 一致")
 	fs.IntVar(&c.items, "items", 10_000, "模拟 DB 里预置的商品数")
 	fs.DurationVar(&c.dbDelay, "db-delay", 5*time.Millisecond, "模拟 DB 每次查询的延迟")
 	fs.IntVar(&c.capacity, "capacity", guanlan.DefaultCapacity, "观澜本地缓存的条目数上限")
@@ -80,13 +91,18 @@ func parseFlags(args []string) (config, error) {
 	default:
 		return config{}, fmt.Errorf("-guanlan must be on or off, got %q", mode)
 	}
-	for _, w := range strings.Split(workers, ",") {
-		if w = strings.TrimSpace(w); w != "" {
-			c.workers = append(c.workers, w)
+	c.etcd = splitList(etcdAddrs)
+	if len(c.etcd) > 0 {
+		explicitWorker := false
+		fs.Visit(func(f *flag.Flag) { explicitWorker = explicitWorker || f.Name == "worker" })
+		if explicitWorker {
+			return config{}, errors.New("-worker and -etcd cannot be used together")
 		}
-	}
-	if c.guanlan && len(c.workers) == 0 {
-		return config{}, errors.New("-worker is required when -guanlan=on")
+	} else {
+		c.workers = splitList(workers)
+		if c.guanlan && len(c.workers) == 0 {
+			return config{}, errors.New("-worker or -etcd is required when -guanlan=on")
+		}
 	}
 	switch eviction {
 	case "heat":
@@ -99,6 +115,17 @@ func parseFlags(args []string) (config, error) {
 		return config{}, errors.New("-items and -events must be positive")
 	}
 	return c, nil
+}
+
+// splitList 把逗号分隔的列表拆开，去掉空白和空项。
+func splitList(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func main() {
@@ -142,9 +169,23 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		startedAt: time.Now(),
 	}
 	if cfg.guanlan {
+		workers := guanlan.WithWorkers(cfg.workers...)
+		if len(cfg.etcd) > 0 {
+			cli, err := clientv3.New(clientv3.Config{
+				Endpoints:   cfg.etcd,
+				DialTimeout: 5 * time.Second,
+				Logger:      zap.NewNop(), // 连接问题由节点发现的日志报告
+			})
+			if err != nil {
+				return fmt.Errorf("etcd client: %w", err)
+			}
+			defer cli.Close() // 在观澜 Client 关闭之后执行
+			workers = guanlan.WithDiscovery(guanlanetcd.NewDiscovery(cli,
+				guanlanetcd.WithPrefix(cfg.etcdPfx), guanlanetcd.WithLogger(logger)))
+		}
 		client, err := guanlan.NewClient(
 			guanlan.WithApp(cfg.app),
-			guanlan.WithWorkers(cfg.workers...),
+			workers,
 			guanlan.WithLogger(logger),
 			guanlan.WithEventHook(events.add),
 		)
@@ -191,7 +232,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 		close(debugDone)
 	}
 	logger.Info("demo-server listening", "addr", lis.Addr().String(), "debug", cfg.debugAddr,
-		"guanlan", cfg.guanlan, "evict", cfg.evict, "items", cfg.items, "db_delay", cfg.dbDelay)
+		"guanlan", cfg.guanlan, "workers", cfg.workers, "etcd", cfg.etcd, "evict", cfg.evict, "items", cfg.items, "db_delay", cfg.dbDelay)
 
 	select {
 	case err = <-serveErr:
