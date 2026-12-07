@@ -78,14 +78,14 @@ SDK 和 Worker 之间使用 gRPC 双向流。每个 SDK 实例与**每一个** W
 
 | 组件 | 单机 | 分布式 |
 |---|---|---|
-| 节点发现（`Discovery`） | 静态地址列表，`WithWorkers(...)` | 监听 etcd，`WithEtcd(...)` |
+| 节点发现（`Discovery`） | 静态地址列表，`WithWorkers(...)` | 监听 etcd，用 `WithDiscovery(...)` 传入 etcd 的实现 |
 | 规则来源（`RuleSource`） | Worker 启动参数或配置文件 | 监听 etcd |
 | Worker 注册 | 不注册 | 启动时向 etcd 注册，带租约 |
 | 上报、路由、判热、推送、本地缓存 | 同一套代码 | 同一套代码 |
 
 ```go
-// Discovery 提供 Worker 地址列表，并在列表变化时推送新值。
-// 静态实现只推送一次。
+// Discovery 提供 Worker 地址列表，并在列表变化时推送新值。每次推送完整列表。
+// 静态实现只推送一次。SDK 公开这个接口（guanlan.Discovery），其他实现通过 WithDiscovery 传入。
 type Discovery interface {
     Watch(ctx context.Context) <-chan []string
 }
@@ -349,7 +349,7 @@ SDK 的 `Close()` 也是优雅的：先停掉上报协程，把最后一批计�
 client, err := guanlan.NewClient(
     guanlan.WithApp("demo"),
     guanlan.WithWorkers("127.0.0.1:7700"),   // 静态地址
-    // guanlan.WithEtcd("127.0.0.1:2379"),   // 或者通过 etcd 发现（规划）
+    // guanlan.WithDiscovery(etcd.NewDiscovery(etcdCli)), // 或者通过 etcd 发现（子包 guanlan/etcd），与 WithWorkers 二选一
     // guanlan.WithLogger(logger),           // 可选，默认 slog.Default()
 )
 defer client.Close()
@@ -374,7 +374,7 @@ items.Invalidate("42")                        // 数据更新之后调用：先�
 观测相关的接口：
 
 ```go
-stats := client.Stats()   // 计数器快照：上报批次与 key 数、丢弃数、热 key 数、本地命中/未命中、回源次数、本地条目数、淘汰与拒绝写入次数、过期删除数
+stats := client.Stats()   // 计数器快照：节点数与已连接节点数、哈希环重建次数与时刻、上报批次与 key 数、丢弃数、热 key 数、本地命中/未命中、回源次数、本地条目数、淘汰与拒绝写入次数、过期删除数
 
 guanlan.WithEventHook(func(e guanlan.Event) {
     // 判热（EventHot）、续期（EventRenew）、到期（EventExpire）、收到失效通知（EventEvict）、
@@ -515,7 +515,10 @@ Go 生态里的同类项目规模较小，思路也有所不同：
 | 压测场景：缓存满时的新热点（`bench -scenario full`，对照开关 `WithoutEviction`、`EventStore` 事件） | v0.2 | 已实现 |
 | 压测场景：长时间内存稳定性（`bench -scenario memory`：30 分钟轮换热点，采样 GC 后的堆，附 pprof 对比） | v0.2 | 已实现 |
 | 压测场景：判热召回率与误判率 | v0.2 | 规划 |
-| etcd 版 `Discovery`、Worker 注册、多 Worker 与哈希环重建、优雅下线（先注销再关闭）、续租约前自检 | v0.3 | 规划 |
+| 公开 `Discovery` 接口与 `WithDiscovery`；SDK 跟随节点列表增减连接、重建哈希环，`Stats` 记录节点数和重建次数 | v0.3 | 已实现 |
+| etcd 版 `Discovery` 与 Worker 注册（子包 `etcd/`：租约、续约、租约丢失后重新注册）；Worker 的 `-etcd`、`-advertise` | v0.3 | 已实现 |
+| 优雅下线：撤销注册 → 等待 `-deregister-wait` → 关闭 | v0.3 | 已实现 |
+| 续租约前自检：`etcd.WithHealthCheck` 已支持，Worker 的自检内容（回环连接走一次 gRPC 收发） | v0.3 | 规划 |
 | 失效广播与禁写窗口、etcd 版 `RuleSource`、降级、Worker 不可达时长统计 | v0.4 | 规划 |
 | Worker 空闲窗口回收、判热防抖动 | v0.4 | 规划 |
 | 性能优化 | v0.5 | 规划 |

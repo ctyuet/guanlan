@@ -39,6 +39,12 @@ func startRun(t *testing.T, rules []registry.Rule) (addr string, stop context.Ca
 // startRunWithDebug 和 startRun 相同；debug 为 true 时同时在随机端口上开启调试接口，返回它的地址。
 func startRunWithDebug(t *testing.T, rules []registry.Rule, debug bool) (addr, debugAddr string, stop context.CancelFunc, runErr <-chan error) {
 	t.Helper()
+	return startRunConfig(t, config{rules: rules, shutdownTimeout: shutdownTimeout}, debug)
+}
+
+// startRunConfig 用给定的配置运行 Worker。
+func startRunConfig(t *testing.T, cfg config, debug bool) (addr, debugAddr string, stop context.CancelFunc, runErr <-chan error) {
+	t.Helper()
 	lis := listenLocal(t)
 	var debugLis net.Listener
 	if debug {
@@ -48,7 +54,7 @@ func startRunWithDebug(t *testing.T, rules []registry.Rule, debug bool) (addr, d
 	ctx, stop := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
 	go func() {
-		errc <- run(ctx, slog.New(slog.DiscardHandler), lis, debugLis, rules, shutdownTimeout)
+		errc <- run(ctx, slog.New(slog.DiscardHandler), lis, debugLis, cfg)
 		close(errc) // 测试和 Cleanup 都可能读它：读走返回值之后，再读会立即返回
 	}()
 	t.Cleanup(func() {
@@ -196,5 +202,86 @@ func TestRunServesDebug(t *testing.T) {
 	}
 	if _, err := hc.Get("http://" + debugAddr + "/debug/stats"); err == nil {
 		t.Fatal("debug port still serving after the worker stopped")
+	}
+}
+
+// fakeRegistration 记录被撤销的时刻。
+type fakeRegistration struct {
+	closed   chan struct{}
+	closedAt time.Time
+}
+
+func (r *fakeRegistration) Close(context.Context) error {
+	r.closedAt = time.Now()
+	close(r.closed)
+	return nil
+}
+
+// TestShutdownDeregistersFirst 验证关闭顺序：先撤销注册，等 deregisterWait 期间照常处理上报和推送，之后才关闭连接。
+func TestShutdownDeregistersFirst(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	reg := &fakeRegistration{closed: make(chan struct{})}
+	registered := make(chan struct{})
+	cfg := config{
+		rules:           []registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: 500, HotTTLMs: 60_000, ValueTTLMs: 10_000}},
+		shutdownTimeout: shutdownTimeout,
+		deregisterWait:  wait,
+		register: func() (registration, error) {
+			close(registered)
+			return reg, nil
+		},
+	}
+	addr, _, stop, runErr := startRunConfig(t, cfg, false)
+	<-registered
+	stream := openChannel(t, addr)
+	time.Sleep(100 * time.Millisecond) // 让 Worker 登记这条连接
+
+	stop()
+	select {
+	case <-reg.closed:
+	case <-time.After(time.Second):
+		t.Fatal("registration was not closed on shutdown")
+	}
+
+	// 已经撤销注册，但还在等待期内：上报照常处理，判热结果照常推送。
+	report := &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Report{Report: &guanlanpb.ReportBatch{
+		Counts: []*guanlanpb.KeyCount{{Key: "item:1", Count: 600}},
+	}}}
+	if err := stream.Send(report); err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := stream.Recv(); err != nil || len(msg.GetHot().GetKeys()) != 1 {
+		t.Fatalf("during the deregister wait: got %v, %v; want a hot key push", msg, err)
+	}
+
+	if _, err := stream.Recv(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("stream ended with %v, want Unavailable", err)
+	}
+	if gap := time.Since(reg.closedAt); gap < wait {
+		t.Fatalf("stream closed %v after deregistering, want at least %v", gap, wait)
+	}
+	if err := <-runErr; err != nil {
+		t.Fatalf("run returned %v", err)
+	}
+}
+
+func TestAdvertiseAddr(t *testing.T) {
+	cases := []struct {
+		advertise, listen, want string
+		wantErr                 bool
+	}{
+		{"worker-1:7700", ":7700", "worker-1:7700", false},
+		{"", "127.0.0.1:7700", "127.0.0.1:7700", false},
+		{"", "worker-1:7700", "worker-1:7700", false},
+		{"", ":7700", "", true},
+		{"", "0.0.0.0:7700", "", true},
+		{"", "[::]:7700", "", true},
+		{"", "bad", "", true},
+	}
+	for _, c := range cases {
+		got, err := advertiseAddr(c.advertise, c.listen)
+		if got != c.want || (err != nil) != c.wantErr {
+			t.Errorf("advertiseAddr(%q, %q) = %q, %v; want %q, error %v", c.advertise, c.listen, got, err, c.want, c.wantErr)
+		}
 	}
 }
