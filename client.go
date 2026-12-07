@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,7 +32,7 @@ type Client struct {
 	opts       options
 	instanceID string
 	logger     *slog.Logger
-	discovery  registry.Discovery
+	discovery  Discovery
 
 	counter *counter
 	hot     *hotSet
@@ -44,6 +45,8 @@ type Client struct {
 	reportedKeys  atomic.Uint64
 	oversizeKeys  atomic.Uint64 // 超过 MaxKeyLen、没有上报的 key 数
 	droppedKeys   atomic.Uint64 // 没有可用 Worker 或与归属 Worker 断开而丢弃的 key 数
+	workerChanges atomic.Uint64 // 节点集合变化（哈希环重建）的次数
+	workersAt     atomic.Int64  // 最近一次节点集合变化的时刻（UnixNano），0 表示还没收到过列表
 
 	cancel       context.CancelFunc // 停止跟随 Discovery，并关闭所有连接
 	done         chan struct{}
@@ -74,9 +77,9 @@ func NewClient(opts ...Option) (*Client, error) {
 	if o.app == "" {
 		return nil, errors.New("guanlan: WithApp is required")
 	}
-	discovery := registry.NewStaticDiscovery(o.workers...)
-	if len(discovery.Addrs()) == 0 {
-		return nil, errors.New("guanlan: at least one worker address is required (WithWorkers)")
+	discovery, err := newDiscovery(o)
+	if err != nil {
+		return nil, err
 	}
 
 	instanceID := newInstanceID()
@@ -101,6 +104,24 @@ func NewClient(opts ...Option) (*Client, error) {
 	go c.reportLoop(reportCtx)
 	go c.cleanLoop(reportCtx)
 	return c, nil
+}
+
+// newDiscovery 按选项返回节点发现：WithDiscovery 传入的，或者 WithWorkers 的固定列表。
+func newDiscovery(o options) (Discovery, error) {
+	if o.discoverySet {
+		if len(o.workers) > 0 {
+			return nil, errors.New("guanlan: WithWorkers and WithDiscovery cannot be used together")
+		}
+		if o.discovery == nil {
+			return nil, errors.New("guanlan: WithDiscovery got a nil Discovery")
+		}
+		return o.discovery, nil
+	}
+	d := registry.NewStaticDiscovery(o.workers...)
+	if len(d.Addrs()) == 0 {
+		return nil, errors.New("guanlan: worker addresses are required (WithWorkers or WithDiscovery)")
+	}
+	return d, nil
 }
 
 // InstanceID 返回本实例的标识，格式为“主机名-进程号-随机串”。
@@ -189,33 +210,64 @@ func (c *Client) flush() {
 
 // watchWorkers 跟随 Discovery 推送的节点列表，新建或关闭到各 Worker 的连接，并重建哈希环。
 // 节点是否在列表里只由 Discovery 决定；连接断开只会触发重连，不会移除节点，
-// 这样所有实例的哈希环始终一致。
+// 这样所有实例的哈希环始终一致。Close 时关闭所有连接。
 func (c *Client) watchWorkers(ctx context.Context) {
 	defer close(c.done)
-	for addrs := range c.discovery.Watch(ctx) {
-		if ctx.Err() != nil {
-			break // 已经在关闭，不再建新连接
+	defer c.closeWorkers()
+	updates := c.discovery.Watch(ctx)
+	for {
+		select {
+		case <-ctx.Done(): // 不依赖 Discovery 关闭 channel，Close 不会被它卡住
+			return
+		case addrs, ok := <-updates:
+			if !ok {
+				if ctx.Err() == nil {
+					c.logger.Error("discovery closed its channel before Close; keeping the last worker list")
+					<-ctx.Done()
+				}
+				return
+			}
+			if ctx.Err() != nil {
+				return // 已经在关闭，不再建新连接
+			}
+			c.updateWorkers(addrs)
 		}
-		c.updateWorkers(addrs)
 	}
-	c.updateWorkers(nil) // ctx 已结束：优雅关闭所有连接
 }
 
+// updateWorkers 按新的节点列表新建或关闭连接，并重建哈希环。节点集合没有变化时什么也不做。
 func (c *Client) updateWorkers(addrs []string) {
-	want := make(map[string]bool, len(addrs))
-	for _, a := range addrs {
-		want[a] = true
+	ring := hashring.New(addrs, 0) // 去重、去掉空地址，结果与顺序无关
+	if slices.Equal(ring.Nodes(), c.ring.Load().Nodes()) {
+		return
 	}
+	stale := c.syncConns(ring.Nodes())
+	// 连接先建好再换环，这样 flush 按新环路由时一定能找到连接。
+	c.ring.Store(ring)
+	c.workerChanges.Add(1)
+	c.workersAt.Store(time.Now().UnixNano())
+	c.logger.Info("workers changed", "workers", ring.Nodes())
+	shutdownConns(stale)
+}
 
+// closeWorkers 关闭所有连接，清空哈希环。
+func (c *Client) closeWorkers() {
+	stale := c.syncConns(nil)
+	c.ring.Store(hashring.New(nil, 0))
+	shutdownConns(stale)
+}
+
+// syncConns 让连接和 want 一致：新建缺少的，从表里移除多余的并返回，由调用方关闭。
+func (c *Client) syncConns(want []string) (stale []*workerConn) {
 	c.mu.Lock()
-	var stale []*workerConn
+	defer c.mu.Unlock()
 	for addr, wc := range c.conns {
-		if !want[addr] {
+		if !slices.Contains(want, addr) {
 			stale = append(stale, wc)
 			delete(c.conns, addr)
 		}
 	}
-	for addr := range want {
+	for _, addr := range want {
 		if _, ok := c.conns[addr]; ok {
 			continue
 		}
@@ -226,13 +278,13 @@ func (c *Client) updateWorkers(addrs []string) {
 		}
 		c.conns[addr] = wc
 	}
-	c.mu.Unlock()
+	return stale
+}
 
-	// 连接先建好再换环，这样 flush 按新环路由时一定能找到连接。
-	c.ring.Store(hashring.New(addrs, 0))
-
+// shutdownConns 并行地优雅关闭连接，每条最多等 closeTimeout。
+func shutdownConns(conns []*workerConn) {
 	var wg sync.WaitGroup
-	for _, wc := range stale {
+	for _, wc := range conns {
 		wg.Go(func() { wc.shutdown(closeTimeout) })
 	}
 	wg.Wait()
@@ -335,10 +387,18 @@ func (c *Client) Stats() Stats {
 		DroppedKeys:   c.droppedKeys.Load(),
 		OversizeKeys:  c.oversizeKeys.Load(),
 		HotKeys:       c.hot.len(),
+		Workers:       c.ring.Load().Len(),
+		WorkerChanges: c.workerChanges.Load(),
+	}
+	if ns := c.workersAt.Load(); ns != 0 {
+		st.WorkersChangedAt = time.Unix(0, ns)
 	}
 	c.mu.Lock()
 	for _, wc := range c.conns {
 		st.DroppedMessages += wc.dropped.Load()
+		if wc.connected.Load() {
+			st.ConnectedWorkers++
+		}
 	}
 	c.mu.Unlock()
 	for _, lc := range c.localCaches() {

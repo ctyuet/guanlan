@@ -5,9 +5,16 @@ import (
 	"time"
 )
 
-// Stats 是 SDK 计数器的快照。计数器从 Client 创建起累计，只增不减；HotKeys 和 Entries 是当前值。
+// Stats 是 SDK 计数器的快照。计数器从 Client 创建起累计，只增不减；
+// Workers、ConnectedWorkers、WorkersChangedAt、HotKeys 和 Entries 是当前值。
 // 各字段分别读取，彼此之间不保证是同一时刻的值。
 type Stats struct {
+	// 节点
+	Workers          int       `json:"workers"`                     // 哈希环上的 Worker 数，只由 Discovery 决定
+	ConnectedWorkers int       `json:"connected_workers"`           // 其中已经建好流的 Worker 数，断线重连期间会少于 Workers
+	WorkerChanges    uint64    `json:"worker_changes"`              // 节点集合变化、哈希环重建的次数，包括第一次收到列表
+	WorkersChangedAt time.Time `json:"workers_changed_at,omitzero"` // 最近一次重建哈希环的时刻，还没收到过列表时为零值
+
 	// 上报
 	ReportBatches   uint64 `json:"report_batches"`   // 交给连接发送的上报批次数
 	ReportedKeys    uint64 `json:"reported_keys"`    // 这些批次里的 key 数，同一个 key 每个上报周期只算一次

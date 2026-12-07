@@ -11,10 +11,12 @@ import (
 type Option func(*options)
 
 type options struct {
-	app       string
-	workers   []string
-	logger    *slog.Logger
-	eventHook func(Event)
+	app          string
+	workers      []string
+	discovery    Discovery
+	discoverySet bool // 调用过 WithDiscovery，用来区分“没设置”和“设成了 nil”
+	logger       *slog.Logger
+	eventHook    func(Event)
 
 	// 以下只供测试使用。
 	dialOpts       []grpc.DialOption
@@ -51,9 +53,17 @@ func WithApp(app string) Option {
 	return func(o *options) { o.app = app }
 }
 
-// WithWorkers 设置 Worker 的固定地址列表（单机或静态部署）。
+// WithWorkers 设置 Worker 的固定地址列表（单机或静态部署）。和 WithDiscovery 只能二选一。
 func WithWorkers(addrs ...string) Option {
 	return func(o *options) { o.workers = append(o.workers, addrs...) }
+}
+
+// WithDiscovery 设置节点发现，用于 Worker 会增减的部署。SDK 跟随它推送的列表新建或关闭连接、重建哈希环。
+// 和 WithWorkers 只能二选一。
+//
+// 列表可以暂时为空：这期间的计数直接丢弃（计入 Stats.DroppedKeys），Worker 出现后自动连接。
+func WithDiscovery(d Discovery) Option {
+	return func(o *options) { o.discovery, o.discoverySet = d, true }
 }
 
 // WithLogger 设置日志输出，默认使用 slog.Default()。

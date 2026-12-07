@@ -147,6 +147,13 @@ func TestNewClientValidation(t *testing.T) {
 	if _, err := NewClient(WithApp("demo"), WithWorkers("")); err == nil {
 		t.Error("NewClient with only an empty worker address succeeded")
 	}
+	if _, err := NewClient(WithApp("demo"), WithDiscovery(nil)); err == nil {
+		t.Error("NewClient with a nil Discovery succeeded")
+	}
+	d := stuckDiscovery{addrs: []string{"127.0.0.1:7700"}}
+	if _, err := NewClient(WithApp("demo"), WithWorkers("127.0.0.1:7700"), WithDiscovery(d)); err == nil {
+		t.Error("NewClient with both WithWorkers and WithDiscovery succeeded")
+	}
 }
 
 func TestClientConnectsWithHello(t *testing.T) {

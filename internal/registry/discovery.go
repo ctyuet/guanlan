@@ -1,20 +1,14 @@
-// Package registry 提供 Worker 的节点发现（Discovery）和判热规则来源（RuleSource）。
+// Package registry 提供固定的 Worker 地址列表（StaticDiscovery）和判热规则来源（RuleSource）。
 //
 // 单机部署使用这里的静态实现；分布式部署时换成基于 etcd 的实现即可。
-// 上报、路由、判热和推送只依赖这两个接口，两种部署形态共用同一套代码。
+// 上报、路由、判热和推送只依赖节点发现和规则来源两个接口，两种部署形态共用同一套代码。
+// 节点发现的接口是 SDK 公开的 guanlan.Discovery，StaticDiscovery 实现了它。
 package registry
 
 import (
 	"context"
 	"slices"
 )
-
-// Discovery 提供 Worker 地址列表，并在列表变化时推送新值。
-//
-// 每次推送的都是完整列表。返回的 channel 在 ctx 结束时关闭。
-type Discovery interface {
-	Watch(ctx context.Context) <-chan []string
-}
 
 // StaticDiscovery 是固定的地址列表，只推送一次。
 type StaticDiscovery struct {
