@@ -6,7 +6,7 @@ Go 语言的热点 key 探测与本地缓存中间件：实时发现突然变热
 
 Redis 集群按 key 分片，同一个 key 的请求总是落在同一个节点上。一件爆款商品、一条热搜，就能把某一个分片打满，加机器也分摊不了。观澜让每个业务实例把访问计数批量上报给 Worker，Worker 汇总所有实例的计数、按滑动窗口判热，再把热 key 推送回所有实例；之后这些 key 由各实例的本地缓存直接返回。
 
-## 压测结论（v0.2）
+## 压测结论
 
 | 场景 | 结果 |
 |---|---|
@@ -15,8 +15,11 @@ Redis 集群按 key 分片，同一个 key 的请求总是落在同一个节点�
 | 判热延迟：冷门 key 突然以 5000 次/秒访问，测 100 次 | P50 256 ms，P99 480 ms。几毫秒就达到阈值（30 次），主要时间花在等下一次上报（每 500 ms 一次） |
 | 缓存满时出现新热点：50 个位置被刚过阈值的 key 占满，一个 key 暴涨 | 判热后 **7.5～9.4 ms** 进入本地缓存；“满了一律拒绝”的做法要等 0～10 s，期间每秒 700 多次回源打到 Redis |
 | 内存稳定性：每分钟换一批热点，持续 30 分钟 | 本地条目数始终不超过上限，热 key 不累积，演示服务的堆在后半段没有增长 |
+| 多 Worker、多实例（v0.3）：2 个 Worker 由 etcd 发现，3 个演示服务轮流接收请求，其余同第一行 | Redis 请求量**下降 47.6%**，和单 Worker、单实例一致 |
+| Worker 故障（v0.3）：压测中途对其中一个 Worker 执行 `docker stop` / `docker kill`，各 5 次 | **0 个请求失败**；优雅下线 0.58 s 被所有实例摘除，意外宕机 4.7 s（等租约过期），都含约 0.5 s 的命令开销；拉起后 1 s 内重新加入 |
+| Worker 吞吐（v0.3）：模拟 SDK 直接上报，每个 Worker 限 1 个核 | 单个 Worker 每秒处理约 190 万条上报；2 个是 1 个的 1.76 倍，没到 2 倍是因为宿主机忙的核越多单核越慢，对照实验见 benchmark.md |
 
-所有数字都在一台开发机上测得：Worker、演示服务和压测器跑在同一台机器上，Redis 跑在本机的虚拟机里（2 个 vCPU）。比例比绝对值更有意义；延迟受环境影响较大，P50 的降幅比热 key 的流量占比大，推测有一部分来自 Redis 压力减轻后自己变快。测法、原始报告和逐条解读见 [docs/benchmark.md](docs/benchmark.md)。
+所有数字都在一台开发机上测得。v0.2：Worker、演示服务和压测器跑在开发机上，Redis 跑在本机的虚拟机里（2 个 vCPU）；v0.3：Redis、etcd 和 Worker 用 docker compose 跑在虚拟机里（6 个 vCPU，每个 Worker 独占 1 个），演示服务和压测器在开发机上。比例比绝对值更有意义；延迟受环境影响较大，P50 的降幅比热 key 的流量占比大，推测有一部分来自 Redis 压力减轻后自己变快。测法、原始报告和逐条解读见 [docs/benchmark.md](docs/benchmark.md)。
 
 ## 工作原理
 
@@ -80,6 +83,8 @@ items.Invalidate("42") // 数据更新之后调用，删除本实例的本地副
 
 从 `GetOrLoad` 拿到的值被所有调用方共享，只能读。需要自己控制缓存逻辑时，可以只用 `client.Report(key)` 和 `client.IsHot(key)`。`client.Stats()` 返回上报、命中、回源、淘汰等计数。
 
+部署多个 Worker 时，用 etcd 发现它们：把 `WithWorkers` 换成 `guanlan.WithDiscovery(etcd.NewDiscovery(etcdCli))`（`github.com/ctyuet/guanlan/etcd`），Worker 启动时加 `-etcd` 参数注册自己。Worker 增减时 SDK 自动重建哈希环，不需要重启业务服务。
+
 ### 3. 看效果
 
 猛打一个 key，看它多久被判热：
@@ -106,10 +111,10 @@ go -C bench run . -redis 127.0.0.1:6379 -scenario compare -runs 1 -warmup 10s -d
 
 ## 当前状态
 
-v0.2，单 Worker 部署。
+v0.3，Worker 集群：多个 Worker 通过 etcd 注册和发现，下线、宕机时自动切换。部署说明见 [deploy/worker](deploy/worker/README.md)。
 
-- **已实现：** 访问计数聚合与批量上报、一致性哈希路由、滑动窗口判热、推送与续期、新连接全量下发、断线重连；本地缓存（容量上限、值的独立有效期、按热度采样淘汰、过期清理）、`GetOrLoad` 与 singleflight；`Stats()`、事件钩子、Worker 调试接口；演示服务和压测器。
-- **还没做：** etcd 服务发现与多 Worker（v0.3）；失效广播，目前 `Invalidate` 只删除本实例的副本，其他实例的副本最迟在 `value_ttl` 后过期（v0.4）；Worker 回收空闲的滑动窗口（v0.4）；性能优化（v0.5）；Prometheus 指标（v1.0）。完整列表见 [design.md 第 8 节](docs/design.md#8-实现状态)。
+- **已实现：** 访问计数聚合与批量上报、一致性哈希路由、滑动窗口判热、推送与续期、新连接全量下发、断线重连；本地缓存（容量上限、值的独立有效期、按热度采样淘汰、过期清理）、`GetOrLoad` 与 singleflight；`Stats()`、事件钩子、Worker 调试接口；etcd 服务发现（`WithDiscovery` 加 `etcd` 子包）、Worker 注册与续约前自检、优雅下线；演示服务、端到端压测器和 Worker 吞吐压测器。
+- **还没做：** 失效广播，目前 `Invalidate` 只删除本实例的副本，其他实例的副本最迟在 `value_ttl` 后过期（v0.4）；Worker 回收空闲的滑动窗口（v0.4）；性能优化（v0.5）；Prometheus 指标（v1.0）。完整列表见 [design.md 第 8 节](docs/design.md#8-实现状态)。
 - **适用范围：** 能容忍秒级不一致的读多写少数据，例如商品详情、文章内容、配置。库存、余额这类必须强一致的数据不要放进本地缓存。
 
 ## 开发

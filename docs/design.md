@@ -519,8 +519,10 @@ Go 生态里的同类项目规模较小，思路也有所不同：
 | etcd 版 `Discovery` 与 Worker 注册（子包 `etcd/`：租约、续约、租约丢失后重新注册）；Worker 的 `-etcd`、`-advertise` | v0.3 | 已实现 |
 | 优雅下线：撤销注册 → 等待 `-deregister-wait` → 关闭 | v0.3 | 已实现 |
 | 续租约前自检：回环连接走一遍 Hello → 半关闭 → 流正常结束（`worker.SelfChecker`，经 `etcd.WithHealthCheck` 接入） | v0.3 | 已实现 |
-| Worker 版本号（`make build-linux` 写入 `git describe`）；`/debug/stats` 显示版本、注册与自检状态 | v0.3 | 已实现 |
+| Worker 版本号（`make build-linux` 写入 `git describe`）；`/debug/stats` 显示版本、注册与自检状态、GOMAXPROCS、进程占用的 CPU 时间 | v0.3 | 已实现 |
 | 演示服务通过 etcd 发现 Worker（`-etcd`） | v0.3 | 已实现 |
+| 部署：`deploy/worker`（每台机器一个 Worker，docker compose）、`deploy/bench`（开发测试环境：Redis、etcd、每个 Worker 独占一个核） | v0.3 | 已实现 |
+| 压测：Worker 吞吐压测器（`bench/worker`）；端到端压测器通过 etcd 发现 Worker、多个 demo-server 轮流请求（`-etcd`、`-instances`）；故障恢复场景（`-scenario failover`） | v0.3 | 已实现 |
 | 失效广播与禁写窗口、etcd 版 `RuleSource`、降级、Worker 不可达时长统计 | v0.4 | 规划 |
 | Worker 空闲窗口回收、判热防抖动 | v0.4 | 规划 |
 | 性能优化 | v0.5 | 规划 |
