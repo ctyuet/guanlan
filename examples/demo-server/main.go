@@ -10,7 +10,7 @@
 // examples 是单独的 Go 模块，所以在仓库根目录用 go -C examples 运行，或者先进入 examples 目录。
 //
 // 读取：观澜本地缓存（只缓存热 key）→ Redis → 模拟 DB（内存 map，每次查询人为延迟 -db-delay）。
-// 修改：写模拟 DB → 删 Redis → Invalidate 本实例的本地副本。
+// 修改：写模拟 DB → 删 Redis → Invalidate（删本实例的本地副本，并经 Worker 广播给其他实例）。
 //
 // 业务端口（-addr）：
 //

@@ -78,7 +78,7 @@ item, err := items.GetOrLoad(ctx, "42", func(ctx context.Context) (Item, error) 
 	return loadFromRedisOrDB(ctx, 42) // 原有的读取逻辑
 })
 
-items.Invalidate("42") // 数据更新之后调用，删除本实例的本地副本
+items.Invalidate("42") // 数据更新之后调用：删除本实例的本地副本，并经 Worker 广播给其他实例
 ```
 
 从 `GetOrLoad` 拿到的值被所有调用方共享，只能读。需要自己控制缓存逻辑时，可以只用 `client.Report(key)` 和 `client.IsHot(key)`。`client.Stats()` 返回上报、命中、回源、淘汰等计数。

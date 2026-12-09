@@ -9,14 +9,20 @@ option go_package = "github.com/ctyuet/guanlan/api/proto;guanlanpb";
 // 流建立后，SDK 发送的第一条消息必须是 Hello。
 service Guanlan {
   rpc Channel(stream ClientMessage) returns (stream ServerMessage);
+
+  // 失效：Worker 把 Evict 广播给同一应用的所有实例（包括调用方）后返回。
+  // 不走 Channel：Worker 按顺序处理同一条流上的消息，失效消息会排在之前的上报批次后面，
+  // 上报量大时要等几十毫秒。单独的 RPC 由 Worker 在另一个协程里处理，不受上报影响。
+  rpc Invalidate(InvalidateRequest) returns (InvalidateResponse);
 }
 
 message ClientMessage {
   oneof body {
     Hello       hello      = 1;   // 连接建立后的第一条消息
     ReportBatch report     = 2;
-    Invalidate  invalidate = 3;
   }
+  reserved 3;   // 曾经是流上的失效消息，已改为 Invalidate RPC
+  reserved "invalidate";
 }
 
 message Hello {
@@ -33,8 +39,13 @@ message KeyCount {
   uint32 count = 2;
 }
 
-message Invalidate {
-  string key = 1;
+message InvalidateRequest {
+  string app = 1;
+  string key = 2;
+}
+
+message InvalidateResponse {
+  uint32 receivers = 1;   // 失效通知放进了多少个连接的发送队列
 }
 
 message ServerMessage {

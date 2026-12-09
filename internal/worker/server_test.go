@@ -196,6 +196,55 @@ func TestBroadcastIsolatedByApp(t *testing.T) {
 	}
 }
 
+// TestInvalidateBroadcastsEvict：Invalidate RPC 把失效通知广播给同一应用的所有连接，不交给 Handler；
+// 缺少 app 或 key 时拒绝。
+func TestInvalidateBroadcastsEvict(t *testing.T) {
+	h := &recordingHandler{}
+	srv, c := startServer(t, Config{Handler: h})
+	a1 := connect(t, c, "a", "a1")
+	a2 := connect(t, c, "a", "a2")
+	b1 := connect(t, c, "b", "b1")
+	waitFor(t, "3 sessions", func() bool { return len(srv.Sessions()) == 3 })
+
+	ctx := context.Background()
+	for _, req := range []*guanlanpb.InvalidateRequest{{App: "a"}, {Key: "item:42"}} {
+		_, err := c.Invalidate(ctx, req)
+		wantCode(t, err, codes.InvalidArgument)
+	}
+	resp, err := c.Invalidate(ctx, &guanlanpb.InvalidateRequest{App: "a", Key: "item:42"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetReceivers() != 2 {
+		t.Fatalf("Receivers = %d, want 2", resp.GetReceivers())
+	}
+	for _, s := range []guanlanpb.Guanlan_ChannelClient{a1, a2} {
+		got, err := s.Recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if k := got.GetEvict().GetKey(); k != "item:42" {
+			t.Fatalf("got %v, want Evict item:42", got)
+		}
+	}
+	if st := srv.Stats(); st.Invalidations != 1 || st.EvictsSent != 2 {
+		t.Fatalf("Invalidations = %d, EvictsSent = %d, want 1 and 2", st.Invalidations, st.EvictsSent)
+	}
+	if h.len() != 0 {
+		t.Fatalf("handler got %d keys from an invalidation", h.len())
+	}
+
+	// 另一个应用收不到：给 b 广播一条热 key，b1 收到的第一条消息就是它。
+	srv.Broadcast("b", &guanlanpb.ServerMessage{Body: &guanlanpb.ServerMessage_Hot{Hot: &guanlanpb.HotKeyBatch{}}})
+	got, err := b1.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.GetHot() == nil {
+		t.Fatalf("app b got %v, want only its own hot batch", got)
+	}
+}
+
 func TestCloseEndsSessionsAndRejectsNew(t *testing.T) {
 	srv, c := startServer(t, Config{})
 	stream := connect(t, c, "demo", "i1")

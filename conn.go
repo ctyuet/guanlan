@@ -22,6 +22,13 @@ const (
 	// sendQueueSize 是每个 Worker 的上报发送队列长度（单位：批）。
 	sendQueueSize = 64
 
+	// invalidateQueueSize 是每个 Worker 待发的失效消息上限（单位：条）。失效消息走单独的 Invalidate RPC，
+	// 不和上报共用队列：上报队列满时会丢掉最旧的批次，Worker 也要按顺序处理完流上的上报才轮得到后面的消息。
+	invalidateQueueSize = 1024
+
+	// invalidateTimeout 是一次 Invalidate RPC 的超时。
+	invalidateTimeout = time.Second
+
 	// closeTimeout 是优雅关闭一条连接的最长等待时间：发完剩余消息，并等 Worker 读完。
 	closeTimeout = time.Second
 )
@@ -40,9 +47,13 @@ type workerConn struct {
 	logger    *slog.Logger
 	onMessage func(addr string, msg *ServerMessage)
 
-	sendq     chan *guanlanpb.ClientMessage
+	sendq     chan *guanlanpb.ClientMessage // 上报批次
 	connected atomic.Bool
-	dropped   atomic.Uint64 // 因断开或队列满而丢弃的消息数
+	dropped   atomic.Uint64 // 因断开或队列满而丢弃的上报批次数
+
+	invq      chan string    // 待发的失效 key，由 invalidateLoop 逐条发出
+	invFailed *atomic.Uint64 // 发送失败的失效消息，计入 Client 的 InvalidationDrops
+	invDone   chan struct{}
 
 	closing   chan struct{} // 关闭后：发完剩余消息、半关闭流，不再重连
 	closeOnce sync.Once
@@ -51,7 +62,7 @@ type workerConn struct {
 }
 
 func newWorkerConn(addr string, hello *guanlanpb.Hello, o options,
-	logger *slog.Logger, onMessage func(string, *ServerMessage)) (*workerConn, error) {
+	logger *slog.Logger, onMessage func(string, *ServerMessage), invFailed *atomic.Uint64) (*workerConn, error) {
 	cc, err := grpc.NewClient(addr, dialOptions(o)...)
 	if err != nil {
 		return nil, err
@@ -67,11 +78,15 @@ func newWorkerConn(addr string, hello *guanlanpb.Hello, o options,
 		logger:    logger.With("worker", addr),
 		onMessage: onMessage,
 		sendq:     make(chan *guanlanpb.ClientMessage, sendQueueSize),
+		invq:      make(chan string, invalidateQueueSize),
+		invFailed: invFailed,
+		invDone:   make(chan struct{}),
 		closing:   make(chan struct{}),
 		cancel:    cancel,
 		done:      make(chan struct{}),
 	}
 	go wc.run(ctx)
+	go wc.invalidateLoop(ctx)
 	return wc, nil
 }
 
@@ -102,19 +117,23 @@ func dialOptions(o options) []grpc.DialOption {
 // shutdown 优雅关闭连接，返回时后台协程都已退出。
 //
 // 连接正常时，发送协程先发完队列里剩余的消息，再半关闭流；Worker 读完后结束这条流，
-// 这样已经入队的计数不会因为关闭而丢失。最多等 timeout，之后强制关闭。没有连上时直接关闭。
+// 这样已经入队的计数不会因为关闭而丢失。待发的失效消息也会发完。最多等 timeout，之后强制关闭。
+// 没有连上时直接关闭。
 func (wc *workerConn) shutdown(timeout time.Duration) {
 	wc.closeOnce.Do(func() { close(wc.closing) })
 	if wc.connected.Load() {
 		t := time.NewTimer(timeout)
-		select {
-		case <-wc.done:
-		case <-t.C:
+		for _, ch := range []chan struct{}{wc.done, wc.invDone} {
+			select {
+			case <-ch:
+			case <-t.C:
+			}
 		}
 		t.Stop()
 	}
 	wc.cancel()
 	<-wc.done
+	<-wc.invDone
 }
 
 func (wc *workerConn) isClosing() bool {
@@ -146,6 +165,64 @@ func (wc *workerConn) send(msg *guanlanpb.ClientMessage) bool {
 			wc.dropped.Add(1)
 		default:
 		}
+	}
+}
+
+// sendInvalidate 把失效 key 交给 invalidateLoop，不会阻塞，返回是否放入了队列。
+// 流没有连上（用来判断这个 Worker 当前是否可用）或者队列已满时返回 false，调用方会改发给别的 Worker。
+func (wc *workerConn) sendInvalidate(key string) bool {
+	if !wc.connected.Load() || wc.isClosing() {
+		return false
+	}
+	select {
+	case wc.invq <- key:
+		return true
+	default:
+		return false
+	}
+}
+
+// invalidateLoop 逐条调用 Worker 的 Invalidate RPC。它和 Channel 流共用一条 gRPC 连接，
+// 但 Worker 在单独的协程里处理，不会排在流上还没处理完的上报批次后面。
+// 关闭时发完队列里剩下的再退出；被强制关闭时，没发完的都算失败。
+func (wc *workerConn) invalidateLoop(ctx context.Context) {
+	defer close(wc.invDone)
+	for {
+		select {
+		case key := <-wc.invq:
+			wc.invalidate(ctx, key)
+		case <-wc.closing:
+			for {
+				select {
+				case key := <-wc.invq:
+					wc.invalidate(ctx, key)
+				default:
+					return
+				}
+			}
+		case <-ctx.Done():
+			for {
+				select {
+				case <-wc.invq:
+					wc.invFailed.Add(1)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (wc *workerConn) invalidate(ctx context.Context, key string) {
+	if ctx.Err() != nil { // 已经被强制关闭，不再发起调用
+		wc.invFailed.Add(1)
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, invalidateTimeout)
+	defer cancel()
+	if _, err := wc.client.Invalidate(ctx, &guanlanpb.InvalidateRequest{App: wc.hello.GetApp(), Key: key}); err != nil {
+		wc.invFailed.Add(1)
+		wc.logger.Debug("invalidate failed", "key", key, "err", err)
 	}
 }
 
@@ -266,6 +343,7 @@ func (wc *workerConn) recvLoop(stream guanlanpb.Guanlan_ChannelClient) error {
 
 // drainQueue 丢弃断开时还没发出的消息：断开期间的计数不再上报。
 // 与 send 之间存在竞态，个别消息可能留到下一条流再发，对统计没有影响。
+// 失效消息不在这里：它走单独的 RPC，发不出去时 invalidateLoop 自己计数。
 func (wc *workerConn) drainQueue() {
 	for {
 		select {

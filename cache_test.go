@@ -227,9 +227,10 @@ func TestInvalidate(t *testing.T) {
 }
 
 // TestInvalidateDuringLoad：失效之前发出的回源，结果不写入本地；失效之后的读取发起新的回源，不搭旧的那次。
+// 关掉禁写窗口，单独检查 epoch：失效之后那次回源的结果要能写入本地。
 func TestInvalidateDuringLoad(t *testing.T) {
 	cl := newBareClient()
-	c := NewCache[string](cl, "item")
+	c := NewCache[string](cl, "item", WithInvalidationHold(0))
 	cl.markHot("item:1", time.Minute)
 
 	release := make(chan struct{})
@@ -257,6 +258,48 @@ func TestInvalidateDuringLoad(t *testing.T) {
 	// 本地是失效之后那次回源写入的 new，旧回源的结果没有覆盖它。
 	if v := mustGet(t, c, "1", nil); v != "new" {
 		t.Fatalf("local value = %q, want new", v)
+	}
+}
+
+// TestInvalidationHold：失效之后的禁写窗口内，回源结果只返回、不写入本地；窗口过后恢复写入。
+// 本实例的 Invalidate 和 Worker 的失效通知都会开启窗口，过期的窗口由 purge 清理。
+func TestInvalidationHold(t *testing.T) {
+	cl := newBareClient()
+	c := NewCache[string](cl, "item", WithInvalidationHold(100*time.Millisecond))
+	cl.markHot("item:1", time.Minute)
+	cl.markHot("item:2", time.Minute)
+	var loads atomic.Int64
+	mustGet(t, c, "1", countingLoad(&loads)) // v1 写入本地
+
+	c.Invalidate("1")
+	for _, want := range []string{"v2", "v3"} { // 窗口内每次读取都回源，结果不写入
+		if v := mustGet(t, c, "1", countingLoad(&loads)); v != want {
+			t.Fatalf("read inside the hold = %q, want %q", v, want)
+		}
+	}
+	if st := cl.Stats(); st.HeldStores != 2 || st.Entries != 0 {
+		t.Fatalf("HeldStores = %d, Entries = %d, want 2 and 0", st.HeldStores, st.Entries)
+	}
+
+	time.Sleep(120 * time.Millisecond)
+	if v := mustGet(t, c, "1", countingLoad(&loads)); v != "v4" {
+		t.Fatalf("first read after the hold = %q, want v4", v)
+	}
+	if v := mustGet(t, c, "1", countingLoad(&loads)); v != "v4" {
+		t.Fatalf("second read after the hold = %q, want the local v4", v)
+	}
+
+	// 失效通知同样开启窗口；窗口过后没人再读，purge 把它清掉。
+	cl.handleServerMessage("w1", &ServerMessage{Body: &guanlanpb.ServerMessage_Evict{Evict: &guanlanpb.Evict{Key: "item:2"}}})
+	mustGet(t, c, "2", countingLoad(&loads))
+	if st := cl.Stats(); st.HeldStores != 3 || st.Evicts != 1 {
+		t.Fatalf("HeldStores = %d, Evicts = %d, want 3 and 1", st.HeldStores, st.Evicts)
+	}
+	c.purge(time.Now().Add(time.Second))
+	for i := range c.shards {
+		if n := len(c.shards[i].held); n != 0 {
+			t.Fatalf("shard %d still holds %d keys after purge", i, n)
+		}
 	}
 }
 

@@ -268,7 +268,7 @@ func TestCloseGivesUpOnUnresponsiveWorker(t *testing.T) {
 func TestSendDropsWhenDisconnectedOrFull(t *testing.T) {
 	wc := &workerConn{sendq: make(chan *guanlanpb.ClientMessage, 2)}
 	msg := func(key string) *guanlanpb.ClientMessage {
-		return &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Invalidate{Invalidate: &guanlanpb.Invalidate{Key: key}}}
+		return &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Report{Report: &guanlanpb.ReportBatch{Counts: []*guanlanpb.KeyCount{{Key: key, Count: 1}}}}}
 	}
 
 	if wc.send(msg("a")) {
@@ -289,7 +289,7 @@ func TestSendDropsWhenDisconnectedOrFull(t *testing.T) {
 		t.Fatalf("dropped = %d, want 2", got)
 	}
 	for _, want := range []string{"c", "d"} {
-		if got := (<-wc.sendq).GetInvalidate().GetKey(); got != want {
+		if got := (<-wc.sendq).GetReport().GetCounts()[0].GetKey(); got != want {
 			t.Fatalf("queued %q, want %q", got, want)
 		}
 	}

@@ -234,13 +234,13 @@ Worker 增减时（`Discovery` 推送了新的节点列表），SDK 重建哈希
 本地缓存是数据源之上的一层只读副本，提供**最终一致**。
 
 - **不一致窗口的上界是本地值的有效期 `value_ttl`。** 没有任何失效通知时，各实例最迟在本地值到期后读到新值。热 key 状态的续期不会延长这个上界（4.5 节）。
-- **`Invalidate` 是加速手段，按尽力而为的方式投递。** 正常情况下它把不一致窗口从 TTL 缩短到一次广播的延迟（目标在 100ms 以内，以实测为准）。广播丢失时由 TTL 兜底。
-- **已知竞态：** 实例 B 在收到失效通知之前回源读到了旧值，在通知到达之后才把旧值写入本地，这份旧值会留到本地值到期。计划的缓解办法是：收到失效通知后，在短时间内（例如 1 秒）拒绝对这个 key 的本地写入（规划）。
+- **`Invalidate` 是加速手段，按尽力而为的方式投递。** 正常情况下它把不一致窗口从 TTL 缩短到一次广播的延迟（目标在 100ms 以内）。实测没有上报压力时 P50 约 0.8 ms、P99 约 1.2 ms；Worker 在上报高峰占满 CPU 时，P99 升到几十毫秒（`docs/benchmark.md`）。广播丢失时由 TTL 兜底。
+- **竞态与禁写窗口。** 实例 B 在收到失效通知之前发起回源、读到旧值，通知到达之后才返回：这次回源的结果不会写入本地（见下面失效流程第 1 步的失效计数）。还剩一种情况：通知到达之后 B 新发起的回源，读到的数据源本身还是旧的，例如数据库从库还没同步，或者 Redis 被别的请求用旧值回填。为此失效之后有一个禁写窗口（默认 1 秒，`WithInvalidationHold`）：窗口内回源的结果只返回给调用方，不写入本地。数据源在窗口结束前变成新值，本地就不会存下旧值；超过窗口仍然是旧值的，只能等 `value_ttl`。代价是窗口内这个 key 的读取都要回源，每个实例同一时刻只有一次（singleflight）。
 
 **失效流程**
 
-1. **调用方先处理自己。** 同步删除本实例的本地副本，让这个 key 正在进行的 singleflight 回源作废（`Forget`），并开启禁写窗口（规划）。不 `Forget` 的话，失效之后的新读取会搭上失效之前发出的那次回源，拿到旧值。作废的那次回源返回后也不写入本地：每个分片带一个失效计数，回源开始前记下，写入前再比较，期间有过失效就放弃写入。同一分片里别的 key 失效也会让它放弃，代价只是多回源一次，写少的场景下可以忽略。这一步不等网络，做完 `Invalidate` 就返回，本实例不依赖广播。
-2. **发给归属 Worker。** 失效消息和上报走同一个哈希环，异步发送，尽力而为。与归属节点的连接不可用时，改发给任意一个连接正常的 Worker：每个 Worker 都连着全部 SDK，由谁来广播效果相同。
+1. **调用方先处理自己。** 同步删除本实例的本地副本，让这个 key 正在进行的 singleflight 回源作废（`Forget`），并开启禁写窗口。不 `Forget` 的话，失效之后的新读取会搭上失效之前发出的那次回源，拿到旧值。作废的那次回源返回后也不写入本地：每个分片带一个失效计数，回源开始前记下，写入前再比较，期间有过失效就放弃写入。同一分片里别的 key 失效也会让它放弃，代价只是多回源一次，写少的场景下可以忽略。这一步不等网络，做完 `Invalidate` 就返回，本实例不依赖广播。
+2. **发给归属 Worker。** 失效消息按和上报相同的哈希环找到归属 Worker，用单独的 `Invalidate` RPC 异步发送，尽力而为、不重试。不走上报用的流：Worker 按顺序处理同一条流上的消息，失效消息会排在之前的上报批次后面，上报量大时要多等几十毫秒。与归属节点的连接不可用时，改发给任意一个连接正常的 Worker：每个 Worker 都连着全部 SDK，由谁来广播效果相同。都发不出去，或者 RPC 失败时，只计数（`Stats.InvalidationDrops`）。
 3. **Worker 广播。** Worker 向同一应用的所有 SDK 广播 `Evict`，包括调用方自己，重复删除没有副作用。Worker 不改变这个 key 的窗口和热 key 状态：数据变了，热度没变。
 4. **各实例删除。** 收到 `Evict` 后做和第 1 步相同的处理：删除本地副本、`Forget`、开启禁写窗口。下一次读取通过 singleflight 回源拿到新值。
 
@@ -357,6 +357,7 @@ defer client.Close()
 // Cache[V] 是带类型的本地缓存视图，只缓存热 key。
 // 命名空间会作为前缀拼到 key 上（item:42），规则按前缀匹配。
 // WithCapacity 可选，限制这个 Cache 的本地条目数（4.5 节）；WithLoadTimeout 可选，热 key 回源的超时，默认 3 秒；
+// WithInvalidationHold 可选，失效之后的禁写窗口，默认 1 秒，0 关闭（4.6 节）；
 // WithoutEviction 可选，缓存满时一律拒绝新 key、不按热度淘汰，只用于对比。
 items := guanlan.NewCache[Item](client, "item", guanlan.WithCapacity(5000))
 
@@ -374,7 +375,7 @@ items.Invalidate("42")                        // 数据更新之后调用：先�
 观测相关的接口：
 
 ```go
-stats := client.Stats()   // 计数器快照：节点数与已连接节点数、哈希环重建次数与时刻、上报批次与 key 数、丢弃数、热 key 数、本地命中/未命中、回源次数、本地条目数、淘汰与拒绝写入次数、过期删除数
+stats := client.Stats()   // 计数器快照：节点数与已连接节点数、哈希环重建次数与时刻、上报批次与 key 数、丢弃数、热 key 数、本地命中/未命中、回源次数、本地条目数、淘汰与拒绝写入次数、过期删除数、失效的发出/未送达/收到次数、禁写窗口内放弃的写入
 
 guanlan.WithEventHook(func(e guanlan.Event) {
     // 判热（EventHot）、续期（EventRenew）、到期（EventExpire）、收到失效通知（EventEvict）、
@@ -390,19 +391,22 @@ guanlan.WithEventHook(func(e guanlan.Event) {
 ```proto
 service Guanlan {
   rpc Channel(stream ClientMessage) returns (stream ServerMessage);
+  rpc Invalidate(InvalidateRequest) returns (InvalidateResponse);   // 失效，不排在流上的上报后面（4.6 节）
 }
 
 message ClientMessage {
   oneof body {
-    Hello       hello      = 1;   // 连接建立后的第一条消息
-    ReportBatch report     = 2;
-    Invalidate  invalidate = 3;
+    Hello       hello  = 1;   // 连接建立后的第一条消息
+    ReportBatch report = 2;
   }
+  reserved 3;                 // 曾经是流上的失效消息
 }
 message Hello       { string app = 1; string instance_id = 2; }
 message ReportBatch { repeated KeyCount counts = 1; }
 message KeyCount    { string key = 1; uint32 count = 2; }
-message Invalidate  { string key = 1; }
+
+message InvalidateRequest  { string app = 1; string key = 2; }
+message InvalidateResponse { uint32 receivers = 1; }   // 失效通知放进了多少个连接的发送队列
 
 message ServerMessage {
   oneof body {
@@ -523,7 +527,8 @@ Go 生态里的同类项目规模较小，思路也有所不同：
 | 演示服务通过 etcd 发现 Worker（`-etcd`） | v0.3 | 已实现 |
 | 部署：`deploy/worker`（每台机器一个 Worker，docker compose）、`deploy/bench`（开发测试环境：Redis、etcd、每个 Worker 独占一个核） | v0.3 | 已实现 |
 | 压测：Worker 吞吐压测器（`bench/worker`）；端到端压测器通过 etcd 发现 Worker、多个 demo-server 轮流请求（`-etcd`、`-instances`）；故障恢复场景（`-scenario failover`） | v0.3 | 已实现 |
-| 失效广播与禁写窗口、etcd 版 `RuleSource`、降级、Worker 不可达时长统计 | v0.4 | 规划 |
+| 失效广播（单独的 `Invalidate` RPC，归属 Worker 不可用时改发其他 Worker）与禁写窗口（`WithInvalidationHold`）；压测：失效广播延迟（`bench/invalidate`） | v0.4 | 已实现 |
+| etcd 版 `RuleSource`、降级、Worker 不可达时长统计 | v0.4 | 规划 |
 | Worker 空闲窗口回收、判热防抖动 | v0.4 | 规划 |
 | 性能优化 | v0.5 | 规划 |
 | 指标、监控面板、一键部署 | v1.0 | 规划 |

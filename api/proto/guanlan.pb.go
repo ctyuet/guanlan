@@ -29,7 +29,6 @@ type ClientMessage struct {
 	//
 	//	*ClientMessage_Hello
 	//	*ClientMessage_Report
-	//	*ClientMessage_Invalidate
 	Body          isClientMessage_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -90,15 +89,6 @@ func (x *ClientMessage) GetReport() *ReportBatch {
 	return nil
 }
 
-func (x *ClientMessage) GetInvalidate() *Invalidate {
-	if x != nil {
-		if x, ok := x.Body.(*ClientMessage_Invalidate); ok {
-			return x.Invalidate
-		}
-	}
-	return nil
-}
-
 type isClientMessage_Body interface {
 	isClientMessage_Body()
 }
@@ -111,15 +101,9 @@ type ClientMessage_Report struct {
 	Report *ReportBatch `protobuf:"bytes,2,opt,name=report,proto3,oneof"`
 }
 
-type ClientMessage_Invalidate struct {
-	Invalidate *Invalidate `protobuf:"bytes,3,opt,name=invalidate,proto3,oneof"`
-}
-
 func (*ClientMessage_Hello) isClientMessage_Body() {}
 
 func (*ClientMessage_Report) isClientMessage_Body() {}
-
-func (*ClientMessage_Invalidate) isClientMessage_Body() {}
 
 type Hello struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -269,27 +253,28 @@ func (x *KeyCount) GetCount() uint32 {
 	return 0
 }
 
-type Invalidate struct {
+type InvalidateRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Key           string                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	App           string                 `protobuf:"bytes,1,opt,name=app,proto3" json:"app,omitempty"`
+	Key           string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *Invalidate) Reset() {
-	*x = Invalidate{}
+func (x *InvalidateRequest) Reset() {
+	*x = InvalidateRequest{}
 	mi := &file_api_proto_guanlan_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *Invalidate) String() string {
+func (x *InvalidateRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*Invalidate) ProtoMessage() {}
+func (*InvalidateRequest) ProtoMessage() {}
 
-func (x *Invalidate) ProtoReflect() protoreflect.Message {
+func (x *InvalidateRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_api_proto_guanlan_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -301,16 +286,67 @@ func (x *Invalidate) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use Invalidate.ProtoReflect.Descriptor instead.
-func (*Invalidate) Descriptor() ([]byte, []int) {
+// Deprecated: Use InvalidateRequest.ProtoReflect.Descriptor instead.
+func (*InvalidateRequest) Descriptor() ([]byte, []int) {
 	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{4}
 }
 
-func (x *Invalidate) GetKey() string {
+func (x *InvalidateRequest) GetApp() string {
+	if x != nil {
+		return x.App
+	}
+	return ""
+}
+
+func (x *InvalidateRequest) GetKey() string {
 	if x != nil {
 		return x.Key
 	}
 	return ""
+}
+
+type InvalidateResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Receivers     uint32                 `protobuf:"varint,1,opt,name=receivers,proto3" json:"receivers,omitempty"` // 失效通知放进了多少个连接的发送队列
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InvalidateResponse) Reset() {
+	*x = InvalidateResponse{}
+	mi := &file_api_proto_guanlan_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InvalidateResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InvalidateResponse) ProtoMessage() {}
+
+func (x *InvalidateResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_proto_guanlan_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InvalidateResponse.ProtoReflect.Descriptor instead.
+func (*InvalidateResponse) Descriptor() ([]byte, []int) {
+	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *InvalidateResponse) GetReceivers() uint32 {
+	if x != nil {
+		return x.Receivers
+	}
+	return 0
 }
 
 type ServerMessage struct {
@@ -326,7 +362,7 @@ type ServerMessage struct {
 
 func (x *ServerMessage) Reset() {
 	*x = ServerMessage{}
-	mi := &file_api_proto_guanlan_proto_msgTypes[5]
+	mi := &file_api_proto_guanlan_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -338,7 +374,7 @@ func (x *ServerMessage) String() string {
 func (*ServerMessage) ProtoMessage() {}
 
 func (x *ServerMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_guanlan_proto_msgTypes[5]
+	mi := &file_api_proto_guanlan_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -351,7 +387,7 @@ func (x *ServerMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServerMessage.ProtoReflect.Descriptor instead.
 func (*ServerMessage) Descriptor() ([]byte, []int) {
-	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{5}
+	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ServerMessage) GetBody() isServerMessage_Body {
@@ -404,7 +440,7 @@ type HotKeyBatch struct {
 
 func (x *HotKeyBatch) Reset() {
 	*x = HotKeyBatch{}
-	mi := &file_api_proto_guanlan_proto_msgTypes[6]
+	mi := &file_api_proto_guanlan_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -416,7 +452,7 @@ func (x *HotKeyBatch) String() string {
 func (*HotKeyBatch) ProtoMessage() {}
 
 func (x *HotKeyBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_guanlan_proto_msgTypes[6]
+	mi := &file_api_proto_guanlan_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -429,7 +465,7 @@ func (x *HotKeyBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HotKeyBatch.ProtoReflect.Descriptor instead.
 func (*HotKeyBatch) Descriptor() ([]byte, []int) {
-	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{6}
+	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *HotKeyBatch) GetKeys() []*HotKey {
@@ -450,7 +486,7 @@ type HotKey struct {
 
 func (x *HotKey) Reset() {
 	*x = HotKey{}
-	mi := &file_api_proto_guanlan_proto_msgTypes[7]
+	mi := &file_api_proto_guanlan_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -462,7 +498,7 @@ func (x *HotKey) String() string {
 func (*HotKey) ProtoMessage() {}
 
 func (x *HotKey) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_guanlan_proto_msgTypes[7]
+	mi := &file_api_proto_guanlan_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -475,7 +511,7 @@ func (x *HotKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HotKey.ProtoReflect.Descriptor instead.
 func (*HotKey) Descriptor() ([]byte, []int) {
-	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{7}
+	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *HotKey) GetKey() string {
@@ -508,7 +544,7 @@ type Evict struct {
 
 func (x *Evict) Reset() {
 	*x = Evict{}
-	mi := &file_api_proto_guanlan_proto_msgTypes[8]
+	mi := &file_api_proto_guanlan_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -520,7 +556,7 @@ func (x *Evict) String() string {
 func (*Evict) ProtoMessage() {}
 
 func (x *Evict) ProtoReflect() protoreflect.Message {
-	mi := &file_api_proto_guanlan_proto_msgTypes[8]
+	mi := &file_api_proto_guanlan_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -533,7 +569,7 @@ func (x *Evict) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Evict.ProtoReflect.Descriptor instead.
 func (*Evict) Descriptor() ([]byte, []int) {
-	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{8}
+	return file_api_proto_guanlan_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Evict) GetKey() string {
@@ -548,14 +584,12 @@ var File_api_proto_guanlan_proto protoreflect.FileDescriptor
 const file_api_proto_guanlan_proto_rawDesc = "" +
 	"\n" +
 	"\x17api/proto/guanlan.proto\x12\n" +
-	"guanlan.v1\"\xaf\x01\n" +
+	"guanlan.v1\"\x87\x01\n" +
 	"\rClientMessage\x12)\n" +
 	"\x05hello\x18\x01 \x01(\v2\x11.guanlan.v1.HelloH\x00R\x05hello\x121\n" +
-	"\x06report\x18\x02 \x01(\v2\x17.guanlan.v1.ReportBatchH\x00R\x06report\x128\n" +
-	"\n" +
-	"invalidate\x18\x03 \x01(\v2\x16.guanlan.v1.InvalidateH\x00R\n" +
-	"invalidateB\x06\n" +
-	"\x04body\":\n" +
+	"\x06report\x18\x02 \x01(\v2\x17.guanlan.v1.ReportBatchH\x00R\x06reportB\x06\n" +
+	"\x04bodyJ\x04\b\x03\x10\x04R\n" +
+	"invalidate\":\n" +
 	"\x05Hello\x12\x10\n" +
 	"\x03app\x18\x01 \x01(\tR\x03app\x12\x1f\n" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
@@ -564,10 +598,12 @@ const file_api_proto_guanlan_proto_rawDesc = "" +
 	"\x06counts\x18\x01 \x03(\v2\x14.guanlan.v1.KeyCountR\x06counts\"2\n" +
 	"\bKeyCount\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05count\x18\x02 \x01(\rR\x05count\"\x1e\n" +
-	"\n" +
-	"Invalidate\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\"o\n" +
+	"\x05count\x18\x02 \x01(\rR\x05count\"7\n" +
+	"\x11InvalidateRequest\x12\x10\n" +
+	"\x03app\x18\x01 \x01(\tR\x03app\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\tR\x03key\"2\n" +
+	"\x12InvalidateResponse\x12\x1c\n" +
+	"\treceivers\x18\x01 \x01(\rR\treceivers\"o\n" +
 	"\rServerMessage\x12+\n" +
 	"\x03hot\x18\x01 \x01(\v2\x17.guanlan.v1.HotKeyBatchH\x00R\x03hot\x12)\n" +
 	"\x05evict\x18\x02 \x01(\v2\x11.guanlan.v1.EvictH\x00R\x05evictB\x06\n" +
@@ -580,9 +616,11 @@ const file_api_proto_guanlan_proto_rawDesc = "" +
 	"\fvalue_ttl_ms\x18\x03 \x01(\rR\n" +
 	"valueTtlMs\"\x19\n" +
 	"\x05Evict\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key2N\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key2\x9b\x01\n" +
 	"\aGuanlan\x12C\n" +
-	"\aChannel\x12\x19.guanlan.v1.ClientMessage\x1a\x19.guanlan.v1.ServerMessage(\x010\x01B/Z-github.com/ctyuet/guanlan/api/proto;guanlanpbb\x06proto3"
+	"\aChannel\x12\x19.guanlan.v1.ClientMessage\x1a\x19.guanlan.v1.ServerMessage(\x010\x01\x12K\n" +
+	"\n" +
+	"Invalidate\x12\x1d.guanlan.v1.InvalidateRequest\x1a\x1e.guanlan.v1.InvalidateResponseB/Z-github.com/ctyuet/guanlan/api/proto;guanlanpbb\x06proto3"
 
 var (
 	file_api_proto_guanlan_proto_rawDescOnce sync.Once
@@ -596,33 +634,35 @@ func file_api_proto_guanlan_proto_rawDescGZIP() []byte {
 	return file_api_proto_guanlan_proto_rawDescData
 }
 
-var file_api_proto_guanlan_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_api_proto_guanlan_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_api_proto_guanlan_proto_goTypes = []any{
-	(*ClientMessage)(nil), // 0: guanlan.v1.ClientMessage
-	(*Hello)(nil),         // 1: guanlan.v1.Hello
-	(*ReportBatch)(nil),   // 2: guanlan.v1.ReportBatch
-	(*KeyCount)(nil),      // 3: guanlan.v1.KeyCount
-	(*Invalidate)(nil),    // 4: guanlan.v1.Invalidate
-	(*ServerMessage)(nil), // 5: guanlan.v1.ServerMessage
-	(*HotKeyBatch)(nil),   // 6: guanlan.v1.HotKeyBatch
-	(*HotKey)(nil),        // 7: guanlan.v1.HotKey
-	(*Evict)(nil),         // 8: guanlan.v1.Evict
+	(*ClientMessage)(nil),      // 0: guanlan.v1.ClientMessage
+	(*Hello)(nil),              // 1: guanlan.v1.Hello
+	(*ReportBatch)(nil),        // 2: guanlan.v1.ReportBatch
+	(*KeyCount)(nil),           // 3: guanlan.v1.KeyCount
+	(*InvalidateRequest)(nil),  // 4: guanlan.v1.InvalidateRequest
+	(*InvalidateResponse)(nil), // 5: guanlan.v1.InvalidateResponse
+	(*ServerMessage)(nil),      // 6: guanlan.v1.ServerMessage
+	(*HotKeyBatch)(nil),        // 7: guanlan.v1.HotKeyBatch
+	(*HotKey)(nil),             // 8: guanlan.v1.HotKey
+	(*Evict)(nil),              // 9: guanlan.v1.Evict
 }
 var file_api_proto_guanlan_proto_depIdxs = []int32{
 	1, // 0: guanlan.v1.ClientMessage.hello:type_name -> guanlan.v1.Hello
 	2, // 1: guanlan.v1.ClientMessage.report:type_name -> guanlan.v1.ReportBatch
-	4, // 2: guanlan.v1.ClientMessage.invalidate:type_name -> guanlan.v1.Invalidate
-	3, // 3: guanlan.v1.ReportBatch.counts:type_name -> guanlan.v1.KeyCount
-	6, // 4: guanlan.v1.ServerMessage.hot:type_name -> guanlan.v1.HotKeyBatch
-	8, // 5: guanlan.v1.ServerMessage.evict:type_name -> guanlan.v1.Evict
-	7, // 6: guanlan.v1.HotKeyBatch.keys:type_name -> guanlan.v1.HotKey
-	0, // 7: guanlan.v1.Guanlan.Channel:input_type -> guanlan.v1.ClientMessage
-	5, // 8: guanlan.v1.Guanlan.Channel:output_type -> guanlan.v1.ServerMessage
-	8, // [8:9] is the sub-list for method output_type
-	7, // [7:8] is the sub-list for method input_type
-	7, // [7:7] is the sub-list for extension type_name
-	7, // [7:7] is the sub-list for extension extendee
-	0, // [0:7] is the sub-list for field type_name
+	3, // 2: guanlan.v1.ReportBatch.counts:type_name -> guanlan.v1.KeyCount
+	7, // 3: guanlan.v1.ServerMessage.hot:type_name -> guanlan.v1.HotKeyBatch
+	9, // 4: guanlan.v1.ServerMessage.evict:type_name -> guanlan.v1.Evict
+	8, // 5: guanlan.v1.HotKeyBatch.keys:type_name -> guanlan.v1.HotKey
+	0, // 6: guanlan.v1.Guanlan.Channel:input_type -> guanlan.v1.ClientMessage
+	4, // 7: guanlan.v1.Guanlan.Invalidate:input_type -> guanlan.v1.InvalidateRequest
+	6, // 8: guanlan.v1.Guanlan.Channel:output_type -> guanlan.v1.ServerMessage
+	5, // 9: guanlan.v1.Guanlan.Invalidate:output_type -> guanlan.v1.InvalidateResponse
+	8, // [8:10] is the sub-list for method output_type
+	6, // [6:8] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_api_proto_guanlan_proto_init() }
@@ -633,9 +673,8 @@ func file_api_proto_guanlan_proto_init() {
 	file_api_proto_guanlan_proto_msgTypes[0].OneofWrappers = []any{
 		(*ClientMessage_Hello)(nil),
 		(*ClientMessage_Report)(nil),
-		(*ClientMessage_Invalidate)(nil),
 	}
-	file_api_proto_guanlan_proto_msgTypes[5].OneofWrappers = []any{
+	file_api_proto_guanlan_proto_msgTypes[6].OneofWrappers = []any{
 		(*ServerMessage_Hot)(nil),
 		(*ServerMessage_Evict)(nil),
 	}
@@ -645,7 +684,7 @@ func file_api_proto_guanlan_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_proto_guanlan_proto_rawDesc), len(file_api_proto_guanlan_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

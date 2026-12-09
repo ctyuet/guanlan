@@ -19,8 +19,14 @@ type Stats struct {
 	ReportBatches   uint64 `json:"report_batches"`   // 交给连接发送的上报批次数
 	ReportedKeys    uint64 `json:"reported_keys"`    // 这些批次里的 key 数，同一个 key 每个上报周期只算一次
 	DroppedKeys     uint64 `json:"dropped_keys"`     // 没有可用 Worker，或与归属 Worker 断开而没有上报的 key 数
-	DroppedMessages uint64 `json:"dropped_messages"` // 因连接断开或发送队列满而丢弃的消息数（目前都是上报批次），只统计当前的连接
+	DroppedMessages uint64 `json:"dropped_messages"` // 因连接断开或发送队列满而丢弃的上报批次数，只统计当前的连接
 	OversizeKeys    uint64 `json:"oversize_keys"`    // 超过 MaxKeyLen、没有上报的 key 数
+
+	// 失效
+	Invalidations     uint64 `json:"invalidations"`      // Invalidate 交给连接发送的失效消息数，其中 RPC 失败的同时计入 InvalidationDrops
+	InvalidationDrops uint64 `json:"invalidation_drops"` // 没有送到 Worker 的失效消息数：没有连接正常的 Worker、队列都满了，或者 RPC 失败
+	Evicts            uint64 `json:"evicts"`             // 收到 Worker 的失效通知数，包括自己发出、被广播回来的
+	HeldStores        uint64 `json:"held_stores"`        // 失效后的禁写窗口内，回源结果没有写入本地的次数
 
 	// 热 key
 	HotKeys int `json:"hot_keys"` // 热 key 集合的条目数，包括已经到期、还没被后台协程清理的

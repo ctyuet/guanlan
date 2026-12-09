@@ -21,7 +21,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Guanlan_Channel_FullMethodName = "/guanlan.v1.Guanlan/Channel"
+	Guanlan_Channel_FullMethodName    = "/guanlan.v1.Guanlan/Channel"
+	Guanlan_Invalidate_FullMethodName = "/guanlan.v1.Guanlan/Invalidate"
 )
 
 // GuanlanClient is the client API for Guanlan service.
@@ -32,6 +33,10 @@ const (
 // 流建立后，SDK 发送的第一条消息必须是 Hello。
 type GuanlanClient interface {
 	Channel(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ClientMessage, ServerMessage], error)
+	// 失效：Worker 把 Evict 广播给同一应用的所有实例（包括调用方）后返回。
+	// 不走 Channel：Worker 按顺序处理同一条流上的消息，失效消息会排在之前的上报批次后面，
+	// 上报量大时要等几十毫秒。单独的 RPC 由 Worker 在另一个协程里处理，不受上报影响。
+	Invalidate(ctx context.Context, in *InvalidateRequest, opts ...grpc.CallOption) (*InvalidateResponse, error)
 }
 
 type guanlanClient struct {
@@ -55,6 +60,16 @@ func (c *guanlanClient) Channel(ctx context.Context, opts ...grpc.CallOption) (g
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Guanlan_ChannelClient = grpc.BidiStreamingClient[ClientMessage, ServerMessage]
 
+func (c *guanlanClient) Invalidate(ctx context.Context, in *InvalidateRequest, opts ...grpc.CallOption) (*InvalidateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(InvalidateResponse)
+	err := c.cc.Invoke(ctx, Guanlan_Invalidate_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GuanlanServer is the server API for Guanlan service.
 // All implementations must embed UnimplementedGuanlanServer
 // for forward compatibility.
@@ -63,6 +78,10 @@ type Guanlan_ChannelClient = grpc.BidiStreamingClient[ClientMessage, ServerMessa
 // 流建立后，SDK 发送的第一条消息必须是 Hello。
 type GuanlanServer interface {
 	Channel(grpc.BidiStreamingServer[ClientMessage, ServerMessage]) error
+	// 失效：Worker 把 Evict 广播给同一应用的所有实例（包括调用方）后返回。
+	// 不走 Channel：Worker 按顺序处理同一条流上的消息，失效消息会排在之前的上报批次后面，
+	// 上报量大时要等几十毫秒。单独的 RPC 由 Worker 在另一个协程里处理，不受上报影响。
+	Invalidate(context.Context, *InvalidateRequest) (*InvalidateResponse, error)
 	mustEmbedUnimplementedGuanlanServer()
 }
 
@@ -75,6 +94,9 @@ type UnimplementedGuanlanServer struct{}
 
 func (UnimplementedGuanlanServer) Channel(grpc.BidiStreamingServer[ClientMessage, ServerMessage]) error {
 	return status.Error(codes.Unimplemented, "method Channel not implemented")
+}
+func (UnimplementedGuanlanServer) Invalidate(context.Context, *InvalidateRequest) (*InvalidateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Invalidate not implemented")
 }
 func (UnimplementedGuanlanServer) mustEmbedUnimplementedGuanlanServer() {}
 func (UnimplementedGuanlanServer) testEmbeddedByValue()                 {}
@@ -104,13 +126,36 @@ func _Guanlan_Channel_Handler(srv interface{}, stream grpc.ServerStream) error {
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Guanlan_ChannelServer = grpc.BidiStreamingServer[ClientMessage, ServerMessage]
 
+func _Guanlan_Invalidate_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InvalidateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuanlanServer).Invalidate(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guanlan_Invalidate_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuanlanServer).Invalidate(ctx, req.(*InvalidateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Guanlan_ServiceDesc is the grpc.ServiceDesc for Guanlan service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var Guanlan_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "guanlan.v1.Guanlan",
 	HandlerType: (*GuanlanServer)(nil),
-	Methods:     []grpc.MethodDesc{},
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Invalidate",
+			Handler:    _Guanlan_Invalidate_Handler,
+		},
+	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "Channel",

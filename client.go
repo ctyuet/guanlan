@@ -48,6 +48,10 @@ type Client struct {
 	workerChanges atomic.Uint64 // 节点集合变化（哈希环重建）的次数
 	workersAt     atomic.Int64  // 最近一次节点集合变化的时刻（UnixNano），0 表示还没收到过列表
 
+	invalidations     atomic.Uint64 // 交给连接发送的失效消息数
+	invalidationDrops atomic.Uint64 // 没有送到 Worker 的失效消息数：没有可用的连接、队列都满了，或者 RPC 失败
+	evicts            atomic.Uint64 // 收到的失效通知数
+
 	cancel       context.CancelFunc // 停止跟随 Discovery，并关闭所有连接
 	done         chan struct{}
 	reportCancel context.CancelFunc // 停止上报和过期清理
@@ -271,7 +275,7 @@ func (c *Client) syncConns(want []string) (stale []*workerConn) {
 		if _, ok := c.conns[addr]; ok {
 			continue
 		}
-		wc, err := newWorkerConn(addr, c.hello(), c.opts, c.logger, c.handleServerMessage)
+		wc, err := newWorkerConn(addr, c.hello(), c.opts, c.logger, c.handleServerMessage, &c.invalidationDrops)
 		if err != nil {
 			c.logger.Error("create worker connection", "worker", addr, "err", err)
 			continue
@@ -314,6 +318,7 @@ func (c *Client) handleServerMessage(addr string, msg *ServerMessage) {
 	case *guanlanpb.ServerMessage_Evict:
 		now := time.Now()
 		key := body.Evict.GetKey()
+		c.evicts.Add(1)
 		c.invalidateLocal(key)
 		if hook != nil {
 			hook(Event{Type: EventEvict, Key: key, Time: now})
@@ -350,6 +355,32 @@ func (c *Client) invalidateLocal(key string) {
 			lc.invalidateKey(key)
 		}
 	}
+}
+
+// sendInvalidate 把失效消息交给 key 的归属 Worker，由它广播给同一应用的所有实例。
+// 与归属 Worker 断开时改发给任意一个连接正常的 Worker：每个 Worker 都连着全部实例，由谁广播效果相同。
+// 不等待发送完成，尽力而为，不重试；发不出去或 RPC 失败时只计数，其他实例的旧值由 value_ttl 兜底。
+//
+// 超过 MaxKeyLen 的 key 不上报、不会变热，也就没有实例缓存它，不需要广播。
+func (c *Client) sendInvalidate(key string) {
+	if key == "" || len(key) > MaxKeyLen {
+		return
+	}
+	owner := c.ring.Load().Get(key)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if wc := c.conns[owner]; wc != nil && wc.sendInvalidate(key) {
+		c.invalidations.Add(1)
+		return
+	}
+	for addr, wc := range c.conns { // map 的遍历顺序是随机的，相当于任选一个
+		if addr != owner && wc.sendInvalidate(key) {
+			c.invalidations.Add(1)
+			return
+		}
+	}
+	c.invalidationDrops.Add(1)
 }
 
 // cleanLoop 每个清理周期删除到期的热 key，以及各个 Cache 里过期或已经冷却的值。
@@ -389,6 +420,10 @@ func (c *Client) Stats() Stats {
 		HotKeys:       c.hot.len(),
 		Workers:       c.ring.Load().Len(),
 		WorkerChanges: c.workerChanges.Load(),
+
+		Invalidations:     c.invalidations.Load(),
+		InvalidationDrops: c.invalidationDrops.Load(),
+		Evicts:            c.evicts.Load(),
 	}
 	if ns := c.workersAt.Load(); ns != 0 {
 		st.WorkersChangedAt = time.Unix(0, ns)

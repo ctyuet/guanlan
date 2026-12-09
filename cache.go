@@ -20,6 +20,9 @@ const (
 	// 靠这个超时避免回源卡死时协程一直挂着。
 	DefaultLoadTimeout = 3 * time.Second
 
+	// DefaultInvalidationHold 是失效之后拒绝写入本地的时长，见 WithInvalidationHold。
+	DefaultInvalidationHold = time.Second
+
 	// maxCacheShards 是 Cache 的最大分片数，必须是 2 的幂。
 	maxCacheShards = 16
 
@@ -41,6 +44,7 @@ type cacheOptions struct {
 	capacity    int
 	loadTimeout time.Duration
 	noEviction  bool
+	hold        time.Duration
 }
 
 // WithCapacity 设置本地条目数上限，默认 DefaultCapacity。小于等于 0 时使用默认值。
@@ -54,6 +58,17 @@ func WithCapacity(n int) CacheOption {
 // 调用方自己的 ctx 只决定它自己最多等多久。非热 key 的回源直接使用调用方的 ctx，不受它影响。
 func WithLoadTimeout(d time.Duration) CacheOption {
 	return func(o *cacheOptions) { o.loadTimeout = d }
+}
+
+// WithInvalidationHold 设置禁写窗口：一个 key 失效之后（本实例调用 Invalidate，或者收到 Worker 的失效通知），
+// 这么长时间内回源拿到的值只返回给调用方，不写入本地，默认 DefaultInvalidationHold。小于等于 0 时关闭。
+//
+// 失效之前发出的回源，结果本来就不会写入（见 Invalidate）。禁写窗口防的是失效之后才发起的回源读到旧数据：
+// 数据库从库还没同步，或者 Redis 被别的请求用旧值回填。没有它，这份旧值会在本地留到 value_ttl；
+// 有了它，只要数据源在窗口结束前变成新值，本地就不会存下旧值。代价是窗口内这个 key 的读取都要回源
+// （每个实例同一时刻只有一次，由 singleflight 合并）。
+func WithInvalidationHold(d time.Duration) CacheOption {
+	return func(o *cacheOptions) { o.hold = d }
 }
 
 // WithoutEviction 让缓存满时一律拒绝新 key，不按热度淘汰已有条目。
@@ -78,6 +93,7 @@ type Cache[V any] struct {
 	capacity    int64
 	loadTimeout time.Duration
 	noEviction  bool
+	hold        time.Duration
 
 	seed   maphash.Seed
 	mask   uint64
@@ -91,6 +107,7 @@ type Cache[V any] struct {
 	evictions  atomic.Uint64
 	rejections atomic.Uint64
 	expired    atomic.Uint64
+	held       atomic.Uint64 // 禁写窗口内放弃的写入
 }
 
 type cacheShard[V any] struct {
@@ -99,6 +116,9 @@ type cacheShard[V any] struct {
 	// epoch 在每次失效时加一，由 mu 保护。回源开始前记下它，写入前再比较：
 	// 回源期间这个分片有过失效，结果就可能是旧值，放弃写入。
 	epoch uint64
+	// held 记录还在禁写窗口内的 key 和窗口结束的时刻，由 mu 保护，第一次失效时才创建。
+	// 写入时发现窗口已过就删掉，其余的由 purge 清理，条目数不超过窗口时长内的失效次数。
+	held map[string]time.Time
 
 	// 命中路径上的计数器放在分片里，和锁在同一条缓存行附近，不额外争抢一个全局计数器。
 	hits   atomic.Uint64
@@ -113,7 +133,7 @@ type cacheEntry[V any] struct {
 
 // NewCache 创建一个本地缓存视图。namespace 为空时 key 不加前缀。
 func NewCache[V any](client *Client, namespace string, opts ...CacheOption) *Cache[V] {
-	o := cacheOptions{capacity: DefaultCapacity, loadTimeout: DefaultLoadTimeout}
+	o := cacheOptions{capacity: DefaultCapacity, loadTimeout: DefaultLoadTimeout, hold: DefaultInvalidationHold}
 	for _, opt := range opts {
 		opt(&o)
 	}
@@ -134,6 +154,7 @@ func NewCache[V any](client *Client, namespace string, opts ...CacheOption) *Cac
 		capacity:    int64(o.capacity),
 		loadTimeout: o.loadTimeout,
 		noEviction:  o.noEviction,
+		hold:        max(o.hold, 0),
 		seed:        maphash.MakeSeed(),
 		mask:        uint64(n - 1),
 		shards:      make([]cacheShard[V], n),
@@ -184,12 +205,17 @@ func (c *Cache[V]) GetOrLoad(ctx context.Context, id string, load func(ctx conte
 	return c.loadShared(ctx, s, key, load)
 }
 
-// Invalidate 删除 id 在本实例的本地副本，并让这个 key 正在进行的回源作废：
-// 之后的读取会重新回源，作废的那次回源结果不会写入本地。数据更新之后调用。
+// Invalidate 在数据更新之后调用，让所有实例丢掉 id 的本地副本。
 //
-// 目前只作用于本实例。广播给其他实例在 v0.4 实现，在此之前其他实例的副本最迟在 value_ttl 后过期。
+// 本实例同步处理：删除本地副本，让这个 key 正在进行的回源作废（结果不写入本地，之后的读取发起新的回源），
+// 并开启禁写窗口（WithInvalidationHold）。返回时本实例已经不会再读到旧值。
+//
+// 其他实例异步处理：失效消息发给这个 key 的归属 Worker，由它广播给同一应用的所有实例，各实例收到后做同样的处理。
+// 广播尽力而为，不重试、不补发；没送到的实例，旧值最迟在 value_ttl 后过期。
 func (c *Cache[V]) Invalidate(id string) {
-	c.invalidateKey(c.prefix + id)
+	key := c.prefix + id
+	c.invalidateKey(key)
+	c.client.sendInvalidate(key)
 }
 
 // lookup 查本地，发现过期就顺手删除（惰性删除）。
@@ -272,6 +298,13 @@ func (c *Cache[V]) insert(s *cacheShard[V], key string, e cacheEntry[V], epoch u
 	if s.epoch != epoch {
 		return false
 	}
+	if until, ok := s.held[key]; ok {
+		if now.Before(until) {
+			c.held.Add(1)
+			return false
+		}
+		delete(s.held, key)
+	}
 	if _, ok := s.m[key]; ok {
 		s.m[key] = e
 		return false
@@ -353,7 +386,8 @@ func (c *Cache[V]) removeLocked(s *cacheShard[V], key string) {
 func (c *Cache[V]) owns(key string) bool { return strings.HasPrefix(key, c.prefix) }
 
 // invalidateKey 删除本地副本，推进 epoch 让进行中的回源放弃写入，并 Forget，
-// 让之后的读取发起新的回源，而不是搭上失效之前发出的那一次。
+// 让之后的读取发起新的回源，而不是搭上失效之前发出的那一次；再开启禁写窗口。
+// 本实例的 Invalidate 和收到 Worker 的失效通知都走这里；调用方随后还会收到自己那条广播，窗口相应延后一点。
 func (c *Cache[V]) invalidateKey(key string) {
 	s := c.shard(key)
 	s.mu.Lock()
@@ -362,6 +396,12 @@ func (c *Cache[V]) invalidateKey(key string) {
 	}
 	s.epoch++
 	c.group.Forget(key)
+	if c.hold > 0 {
+		if s.held == nil {
+			s.held = make(map[string]time.Time)
+		}
+		s.held[key] = time.Now().Add(c.hold)
+	}
 	s.mu.Unlock()
 }
 
@@ -374,6 +414,11 @@ func (c *Cache[V]) purge(now time.Time) {
 			if !now.Before(e.expiresAt) || !c.client.hot.contains(k, now) {
 				c.removeLocked(s, k)
 				c.expired.Add(1)
+			}
+		}
+		for k, until := range s.held {
+			if !now.Before(until) {
+				delete(s.held, k)
 			}
 		}
 		s.mu.Unlock()
@@ -396,4 +441,5 @@ func (c *Cache[V]) addStats(st *Stats) {
 	st.Evictions += c.evictions.Load()
 	st.Rejections += c.rejections.Load()
 	st.Expired += c.expired.Load()
+	st.HeldStores += c.held.Load()
 }

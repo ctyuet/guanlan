@@ -91,6 +91,8 @@ type Stats struct {
 	ReportBatches  uint64 `json:"report_batches"`   // 收到的上报批次数
 	ReportedKeys   uint64 `json:"reported_keys"`    // 收到的 key 条数（每个 KeyCount 算一条）
 	SlowDisconnect uint64 `json:"slow_disconnects"` // 因发送队列满被断开的连接数
+	Invalidations  uint64 `json:"invalidations"`    // 收到的失效消息数
+	EvictsSent     uint64 `json:"evicts_sent"`      // 广播出去的失效通知数，每个收到的连接算一条
 }
 
 // Server 实现 guanlanpb.GuanlanServer。
@@ -107,6 +109,8 @@ type Server struct {
 	reportBatches  atomic.Uint64
 	reportedKeys   atomic.Uint64
 	slowDisconnect atomic.Uint64
+	invalidations  atomic.Uint64
+	evictsSent     atomic.Uint64
 }
 
 // NewServer 创建 Server。
@@ -221,8 +225,6 @@ func (s *Server) recvLoop(stream guanlanpb.Guanlan_ChannelServer, sess *session)
 			s.reportBatches.Add(1)
 			s.reportedKeys.Add(uint64(len(counts)))
 			s.cfg.Handler.OnReport(sess.app, counts)
-		case *guanlanpb.ClientMessage_Invalidate:
-			// TODO: 广播失效通知。
 		case *guanlanpb.ClientMessage_Hello:
 			sess.cancel(status.Error(codes.InvalidArgument, "duplicate Hello"))
 			return
@@ -253,6 +255,20 @@ func (s *Server) unregister(sess *session) {
 	if len(set) == 0 {
 		delete(s.apps, sess.app)
 	}
+}
+
+// Invalidate 把失效通知广播给同一应用的所有实例，包括调用方自己（重复删除没有副作用），返回放进了多少个连接的发送队列。
+// 不改动这个 key 的窗口和热 key 状态：数据变了，热度没变。
+//
+// 它是单独的 RPC，由 gRPC 在自己的协程里调用，不会排在 Channel 上还没处理完的上报批次后面。
+func (s *Server) Invalidate(_ context.Context, req *guanlanpb.InvalidateRequest) (*guanlanpb.InvalidateResponse, error) {
+	if req.GetApp() == "" || req.GetKey() == "" {
+		return nil, status.Error(codes.InvalidArgument, "app and key are required")
+	}
+	s.invalidations.Add(1)
+	n := s.Broadcast(req.GetApp(), &guanlanpb.ServerMessage{Body: &guanlanpb.ServerMessage_Evict{Evict: &guanlanpb.Evict{Key: req.GetKey()}}})
+	s.evictsSent.Add(uint64(n))
+	return &guanlanpb.InvalidateResponse{Receivers: uint32(n)}, nil
 }
 
 // Broadcast 把消息放进同一应用所有 session 的发送队列，返回成功放入的数量。
@@ -300,6 +316,8 @@ func (s *Server) Stats() Stats {
 		ReportBatches:  s.reportBatches.Load(),
 		ReportedKeys:   s.reportedKeys.Load(),
 		SlowDisconnect: s.slowDisconnect.Load(),
+		Invalidations:  s.invalidations.Load(),
+		EvictsSent:     s.evictsSent.Load(),
 	}
 }
 
