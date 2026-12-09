@@ -123,9 +123,10 @@ func (r *Registration) tick(parent context.Context, timeout time.Duration) {
 		}
 	}
 	if r.lease != 0 {
+		sent := time.Now() // 租约从 etcd 处理请求时算起，用发出请求的时刻估计到期时间，只会偏早
 		resp, err := r.cli.KeepAliveOnce(ctx, r.lease)
 		if err == nil {
-			r.renewedUntil.Store(time.Now().Add(time.Duration(resp.TTL) * time.Second).UnixNano())
+			r.renewedUntil.Store(sent.Add(time.Duration(resp.TTL) * time.Second).UnixNano())
 			return
 		}
 		if parent.Err() != nil {
@@ -144,6 +145,7 @@ func (r *Registration) tick(parent context.Context, timeout time.Duration) {
 
 func (r *Registration) register(ctx context.Context) {
 	ttl := int64(math.Ceil(r.opts.ttl.Seconds()))
+	sent := time.Now() // 同 tick：到期时间从申请租约之前算起
 	grant, err := r.cli.Grant(ctx, ttl)
 	if err != nil {
 		r.logFailure(ctx, "grant lease", err)
@@ -154,7 +156,7 @@ func (r *Registration) register(ctx context.Context) {
 		return
 	}
 	r.lease = grant.ID
-	r.renewedUntil.Store(time.Now().Add(time.Duration(grant.TTL) * time.Second).UnixNano())
+	r.renewedUntil.Store(sent.Add(time.Duration(grant.TTL) * time.Second).UnixNano())
 	r.opts.logger.Info("etcd: registered", "key", r.key, "ttl", time.Duration(grant.TTL)*time.Second)
 }
 

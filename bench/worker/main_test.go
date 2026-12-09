@@ -15,9 +15,10 @@ import (
 )
 
 // startWorker 在进程内起一个真实的 Worker，返回 gRPC 地址和调试接口地址。
+// 阈值设得足够高，不限速时也不会判热：测的是吞吐，机器快的时候 1000 个 key 每个每秒也能超过几千次。
 func startWorker(t *testing.T) (addr, debug string) {
 	t.Helper()
-	det := worker.NewDetector([]registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: 1000, HotTTLMs: 60000, ValueTTLMs: 10000}}, nil)
+	det := worker.NewDetector([]registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: 1 << 30, HotTTLMs: 60000, ValueTTLMs: 10000}}, nil)
 	srv := worker.NewServer(worker.Config{Handler: det})
 	det.SetBroadcast(srv.Broadcast)
 	gs := grpc.NewServer(worker.ServerOptions()...)

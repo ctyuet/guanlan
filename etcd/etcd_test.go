@@ -149,9 +149,7 @@ func TestDiscoveryEmptyThenRegister(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectPush(t, ch, 3*time.Second, "w1:7700")
-	if !r.Registered() {
-		t.Fatal("Registered() = false after the key appeared")
-	}
+	waitRegistered(t, r, "after the key appeared")
 	if r.Key() != prefix+"w1:7700" {
 		t.Fatalf("Key() = %q", r.Key())
 	}
@@ -238,9 +236,7 @@ func TestHealthCheckStopsRenewal(t *testing.T) {
 
 	healthy.Store(true)
 	expectPush(t, ch, 3*time.Second, "w1:7700")
-	if !r.Registered() {
-		t.Fatal("Registered() = false after re-registering")
-	}
+	waitRegistered(t, r, "after re-registering")
 }
 
 func TestRegisterValidation(t *testing.T) {
@@ -370,4 +366,17 @@ func TestStuckWorkerIsRemoved(t *testing.T) {
 	h.stuck.Store(false)
 	close(h.release) // 放走卡住的自检连接
 	expectPush(t, ch, 3*time.Second, lis.Addr().String())
+}
+
+// waitRegistered 等 Registered() 变成 true。Put 返回之后后台协程才更新状态，
+// watch 有可能先看到 key，所以看到 key 之后还要等一小会儿。
+func waitRegistered(t *testing.T, r *Registration, when string) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !r.Registered() {
+		if time.Now().After(deadline) {
+			t.Fatalf("Registered() = false %s", when)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
