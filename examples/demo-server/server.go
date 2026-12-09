@@ -219,7 +219,7 @@ func (s *server) putItem(w http.ResponseWriter, r *http.Request) {
 		s.reply(w, it, err)
 		return
 	}
-	// 先删 Redis，再让本地副本失效（design.md 4.6 节）。删除失败时 Redis 里的旧值留到 -redis-ttl 过期。
+	// 先删 Redis，再让本地副本失效。删除失败时 Redis 里的旧值留到 -redis-ttl 过期。
 	if err := s.store.del(r.Context(), redisKeyPrefix+strconv.FormatInt(id, 10)); err != nil {
 		s.redisErrors.Add(1)
 		s.logger.Warn("delete redis key after update", "id", id, "err", err)

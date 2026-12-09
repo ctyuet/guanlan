@@ -73,7 +73,7 @@ func WithInvalidationHold(d time.Duration) CacheOption {
 
 // WithoutEviction 让缓存满时一律拒绝新 key，不按热度淘汰已有条目。
 //
-// 默认的做法（按热度采样淘汰，design.md 4.5 节）能让突然暴涨的 key 几毫秒内进入本地缓存；一律拒绝时，
+// 默认的做法（按热度采样淘汰）能让突然暴涨的 key 几毫秒内进入本地缓存；一律拒绝时，
 // 新 key 要等已有条目的值过期、腾出位置才能进来，最多要等一个 value_ttl，这段时间它的流量全部回源。
 // 这个选项主要用来对比两种做法，一般不需要设置。
 func WithoutEviction() CacheOption {
