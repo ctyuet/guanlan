@@ -9,8 +9,7 @@
 // key 在 -keys 个之间均匀分布，每个 key 每秒被上报的次数远低于判热阈值，测的是计数本身的开销，
 // 不包含判热推送。报告输出为 markdown，同时保存在 -out 目录下。
 //
-// Worker 的调试接口要能从压测机访问（默认是 gRPC 端口加 1）。每一级会在 Worker 里新建窗口，
-// Worker 目前不回收空闲窗口（v0.4），所以 -keys 不要设得太大，连续测量之间最好重启 Worker。
+// Worker 的调试接口要能从压测机访问（默认是 gRPC 端口加 1）。
 package main
 
 import (

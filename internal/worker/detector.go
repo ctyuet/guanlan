@@ -2,8 +2,10 @@ package worker
 
 import (
 	"cmp"
+	"context"
 	"hash/maphash"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -31,7 +33,16 @@ type detectorShard struct {
 	mu      sync.Mutex
 	windows map[appKey]*window.Window
 	hot     map[appKey]hotState
+	// peak 是上次重建 windows 以来回收前见过的最大窗口数。Go 的 map 删除元素后不缩小，
+	// 回收后剩下的不到 peak 的 1/shrinkRatio 时，把剩下的复制到新 map，旧的表交给 GC。
+	peak int
 }
+
+// shrinkRatio 和 minShrink 控制什么时候重建分片的窗口表，见 detectorShard.peak。
+const (
+	shrinkRatio = 4
+	minShrink   = 1024
+)
 
 // Detector 汇总所有 SDK 的上报，用滑动窗口统计每个 key 的全局访问次数，
 // 达到规则阈值就判热，并广播给同一应用的所有 SDK。它实现了 Handler。
@@ -51,6 +62,12 @@ type Detector struct {
 	renewed  atomic.Uint64 // 续期推送的次数
 	counted  atomic.Uint64 // 匹配规则、计入窗口的 key 条数
 	ignored  atomic.Uint64 // 没有匹配规则、直接丢弃的 key 条数
+
+	sweeps        atomic.Uint64
+	reclaimed     atomic.Uint64 // 回收的窗口数
+	expiredHot    atomic.Uint64 // 清理掉的过期热 key 状态数
+	lastSweep     atomic.Int64  // 最近一次回收的总耗时（纳秒）
+	lastSweepHold atomic.Int64  // 最近一次回收中，单个分片持锁最久的时间（纳秒）
 }
 
 // NewDetector 用给定的规则创建 Detector。logger 为 nil 时使用 slog.Default()。
@@ -142,6 +159,64 @@ func (d *Detector) OnReport(app string, counts []*guanlanpb.KeyCount) {
 	}
 }
 
+// Sweep 回收窗口内已经没有计数的窗口，以及已经过期的热 key 状态，一次只锁一个分片。
+// 返回回收的窗口数和清理的热 key 状态数。
+//
+// 窗口内没有计数时，删掉它不会改变任何结果：之后这个 key 再有上报，新建的窗口和留着的旧窗口
+// 算出的总数相同。所以这里不需要“空闲多久才回收”的参数，窗口一滑空就可以删。
+func (d *Detector) Sweep() (windows, hot int) {
+	start := d.now()
+	var maxHold time.Duration
+	for i := range d.shards {
+		s := &d.shards[i]
+		s.mu.Lock()
+		now := d.now()
+		s.peak = max(s.peak, len(s.windows))
+		for k, w := range s.windows {
+			if w.Idle(now) {
+				delete(s.windows, k)
+				windows++
+			}
+		}
+		if s.peak >= minShrink && len(s.windows) < s.peak/shrinkRatio {
+			m := make(map[appKey]*window.Window, len(s.windows))
+			maps.Copy(m, s.windows)
+			s.windows, s.peak = m, len(m)
+		}
+		for k, st := range s.hot {
+			if !now.Before(st.expiresAt) {
+				delete(s.hot, k)
+				hot++
+			}
+		}
+		maxHold = max(maxHold, d.now().Sub(now))
+		s.mu.Unlock()
+	}
+	d.sweeps.Add(1)
+	d.reclaimed.Add(uint64(windows))
+	d.expiredHot.Add(uint64(hot))
+	d.lastSweep.Store(int64(d.now().Sub(start)))
+	d.lastSweepHold.Store(int64(maxHold))
+	return windows, hot
+}
+
+// RunSweeper 每隔 interval 调用一次 Sweep，直到 ctx 结束。interval <= 0 时不回收。
+func (d *Detector) RunSweeper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			d.Sweep()
+		}
+	}
+}
+
 // HotKeys 返回应用当前所有未过期的热 key，ttl_ms 是剩余的有效期。顺带删掉已经过期的热 key 状态。
 func (d *Detector) HotKeys(app string) []*guanlanpb.HotKey {
 	now := d.now()
@@ -201,6 +276,12 @@ type DetectorStats struct {
 	Renewed     uint64 `json:"renewed"`      // 续期推送的次数
 	CountedKeys uint64 `json:"counted_keys"` // 匹配规则、计入窗口的 key 条数
 	IgnoredKeys uint64 `json:"ignored_keys"` // 没有匹配规则、直接丢弃的 key 条数
+
+	Sweeps           uint64  `json:"sweeps"`             // 回收的次数
+	ReclaimedWindows uint64  `json:"reclaimed_windows"`  // 回收的窗口数（窗口内已经没有计数）
+	ExpiredHotKeys   uint64  `json:"expired_hot_keys"`   // 回收时清理掉的过期热 key 状态数
+	LastSweepMs      float64 `json:"last_sweep_ms"`      // 最近一次回收的总耗时
+	LastSweepHoldMs  float64 `json:"last_sweep_hold_ms"` // 最近一次回收中，单个分片持锁最久的时间，这期间这个分片的上报要等待
 }
 
 // Stats 返回计数器快照。
@@ -210,6 +291,12 @@ func (d *Detector) Stats() DetectorStats {
 		Renewed:     d.renewed.Load(),
 		CountedKeys: d.counted.Load(),
 		IgnoredKeys: d.ignored.Load(),
+
+		Sweeps:           d.sweeps.Load(),
+		ReclaimedWindows: d.reclaimed.Load(),
+		ExpiredHotKeys:   d.expiredHot.Load(),
+		LastSweepMs:      float64(d.lastSweep.Load()) / 1e6,
+		LastSweepHoldMs:  float64(d.lastSweepHold.Load()) / 1e6,
 	}
 	for i := range d.shards {
 		s := &d.shards[i]

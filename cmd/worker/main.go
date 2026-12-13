@@ -47,6 +47,7 @@ func main() {
 	addr := flag.String("addr", ":7700", "gRPC 监听地址")
 	debugAddr := flag.String("debug-addr", "127.0.0.1:7701", "调试接口的 HTTP 监听地址，为空则不开启")
 	rulesPath := flag.String("rules", "", "判热规则 JSON 文件路径")
+	sweepInterval := flag.Duration("sweep-interval", 10*time.Second, "回收空闲窗口的间隔：窗口内已经没有计数的 key 不再占内存；0 表示不回收")
 	shutdownTimeout := flag.Duration("shutdown-timeout", 5*time.Second, "优雅关闭的最长等待时间，超时后强制关闭")
 	etcdAddrs := flag.String("etcd", "", "etcd 地址，多个用逗号分隔；为空则不注册（单机形态）")
 	advertise := flag.String("advertise", "", "注册到 etcd 的地址，SDK 用它连接本 Worker；默认取 -addr，-addr 没写主机时必须指定")
@@ -80,7 +81,7 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	cfg := config{rules: rules, shutdownTimeout: *shutdownTimeout, deregisterWait: *deregisterWait, version: buildVersion()}
+	cfg := config{rules: rules, sweepInterval: *sweepInterval, shutdownTimeout: *shutdownTimeout, deregisterWait: *deregisterWait, version: buildVersion()}
 	if *etcdAddrs != "" {
 		self, err := advertiseAddr(*advertise, *addr)
 		if err != nil {
@@ -196,6 +197,7 @@ func (r *etcdRegistration) Status() worker.RegistrationStatus {
 
 type config struct {
 	rules           []registry.Rule
+	sweepInterval   time.Duration // 回收空闲窗口的间隔，0 表示不回收
 	shutdownTimeout time.Duration
 	// register 在 gRPC 开始服务之后调用，把 Worker 注册到节点发现；listen 是 gRPC 实际监听的地址，自检用。
 	// nil 表示不注册（单机形态）。
@@ -216,6 +218,7 @@ func run(ctx context.Context, logger *slog.Logger, lis, debugLis net.Listener, c
 	initial := <-updates
 	logRules(logger, initial)
 	detector := worker.NewDetector(initial, logger)
+	go detector.RunSweeper(ctx, cfg.sweepInterval)
 	go func() {
 		for rs := range updates { // 静态规则只推送一次；换成 etcd 后，这里接收规则变更
 			logRules(logger, rs)

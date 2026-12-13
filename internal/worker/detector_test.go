@@ -326,3 +326,70 @@ func TestDetectorCountsKeys(t *testing.T) {
 		t.Fatalf("Stats = %+v, want 2 counted and 2 ignored", st)
 	}
 }
+
+// TestDetectorSweep：窗口滑空就回收，回收前后判热结果一样；热 key 状态到期后才清理，窗口回收不影响它。
+func TestDetectorSweep(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 600, "item:2", 100))
+	td.takeSent()
+
+	td.advance(500 * time.Millisecond) // 两个窗口都还有计数
+	if w, h := td.Sweep(); w != 0 || h != 0 {
+		t.Fatalf("Sweep inside the window reclaimed %d windows, %d hot keys", w, h)
+	}
+
+	td.advance(600 * time.Millisecond) // 超过 1 秒的窗口：两个都滑空了
+	if w, h := td.Sweep(); w != 2 || h != 0 {
+		t.Fatalf("Sweep = %d windows, %d hot keys, want 2 and 0 (item:1 is still hot)", w, h)
+	}
+	if st := td.Stats(); st.Windows != 0 || st.HotKeys != 1 || st.ReclaimedWindows != 2 || st.Sweeps != 2 {
+		t.Fatalf("Stats = %+v", st)
+	}
+
+	// 回收之后再上报，从零开始计数，和窗口一直留着时一样：400 次不到阈值，再来 100 次才判热。
+	td.advance(61 * time.Second) // item:1 的热 key 状态也过期了
+	td.OnReport(report("demo", "item:1", 400))
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("pushed %v below the threshold after reclaim", s)
+	}
+	td.OnReport(report("demo", "item:1", 100))
+	if s := td.takeSent(); len(s) != 1 {
+		t.Fatalf("sent = %v, want a detection at the threshold", s)
+	}
+
+	td.advance(2 * time.Second)
+	td.Sweep()
+	td.advance(61 * time.Second)
+	if w, h := td.Sweep(); w != 0 || h != 1 {
+		t.Fatalf("final Sweep = %d windows, %d hot keys, want 0 and 1", w, h)
+	}
+	if st := td.Stats(); st.Windows != 0 || st.HotKeys != 0 || st.ExpiredHotKeys != 1 {
+		t.Fatalf("Stats after expiry = %+v", st)
+	}
+}
+
+// BenchmarkDetectorSweep 测一次回收的耗时，以及单个分片持锁的最长时间。
+func BenchmarkDetectorSweep(b *testing.B) {
+	for _, n := range []int{100_000, 1_000_000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			// 持锁时间要用真实的时钟测；窗口滑空靠在真实时间上加一个偏移。
+			d := NewDetector(testRules, discardLogger)
+			var offset time.Duration
+			d.now = func() time.Time { return time.Now().Add(offset) }
+			counts := make([]*guanlanpb.KeyCount, n)
+			for i := range counts {
+				counts[i] = &guanlanpb.KeyCount{Key: fmt.Sprintf("item:%d", i), Count: 1}
+			}
+			var hold float64
+			for b.Loop() {
+				b.StopTimer()
+				d.OnReport("demo", counts)
+				offset += 2 * time.Second
+				b.StartTimer()
+				d.Sweep()
+				hold = max(hold, d.Stats().LastSweepHoldMs)
+			}
+			b.ReportMetric(hold, "max-hold-ms")
+		})
+	}
+}

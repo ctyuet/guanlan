@@ -344,7 +344,7 @@ func writeMemory(b *strings.Builder, res memResult, cfg config, r rule) {
 		default:
 			b.WriteString("**后半段仍在上涨，疑似持续增长**，看下面的 pprof 对比。\n")
 		}
-		fmt.Fprintf(b, "- Worker 的堆（GC 后）：同样两段平均 %.2f MB → %.2f MB，窗口数 %d → %d。Worker 还不回收空闲的窗口（v0.4），每个出现过的 key 都留着一个窗口，所以它会随出现过的 key 数增长。\n",
+		fmt.Fprintf(b, "- Worker 的堆（GC 后）：同样两段平均 %.2f MB → %.2f MB，窗口数 %d → %d。窗口内已经没有计数的窗口会被 Worker 定期回收，窗口数只反映最近还在访问的 key。\n",
 			mb(uint64(wEarly)), mb(uint64(wLate)), first.workerWindows, lastS.workerWindows)
 	}
 	fmt.Fprintf(b, "- SDK 热 key 数最多 %d：每批 %d 个，上一批的热 key 状态要到最后一次续期之后 hot_ttl（%d s）才到期，所以换批之后的一段时间里同时有两批，另外还有背景流量里少数够热的 key。\n",

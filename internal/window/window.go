@@ -13,6 +13,7 @@ const DefaultBuckets = 10
 type Window struct {
 	bucketNanos int64
 	buckets     []bucket
+	newest      int64 // 最近一次写入的桶编号，Idle 用它判断窗口是否已经滑空
 }
 
 type bucket struct {
@@ -40,7 +41,14 @@ func (w *Window) Add(now time.Time, n uint64) uint64 {
 		b.epoch, b.count = e, 0 // 这个桶上一次用是一圈之前，旧数据已经出了窗口
 	}
 	b.count += n
+	w.newest = max(w.newest, e)
 	return w.sum(e)
+}
+
+// Idle 报告 now 时刻窗口里是否已经没有任何写入：最近一次写入的桶也已经滑出了窗口。
+// 只比较一个数，比 Sum 便宜，回收空闲窗口时用它。
+func (w *Window) Idle(now time.Time) bool {
+	return w.newest <= w.epoch(now)-int64(len(w.buckets))
 }
 
 // Sum 返回 now 时刻窗口内的总数。
