@@ -174,7 +174,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg config) error {
 			cli, err := clientv3.New(clientv3.Config{
 				Endpoints:   cfg.etcd,
 				DialTimeout: 5 * time.Second,
-				Logger:      zap.NewNop(), // 连接问题由节点发现的日志报告
+				DialOptions: guanlanetcd.DialOptions(), // etcd 恢复后尽快连回去
+				Logger:      zap.NewNop(),              // 连接问题由节点发现的日志报告
 			})
 			if err != nil {
 				return fmt.Errorf("etcd client: %w", err)

@@ -18,6 +18,8 @@
 //	failover 故障恢复：对 -workers 里最后一个 Worker 轮流执行 docker stop 和 docker kill（通过 -fault-cmd），
 //	         测所有 SDK 摘除它、它负责的热 key 在其他 Worker 上重新判热、再拉起后重新加入的时间；
 //	         需要 -etcd，不包含在 all 里
+//	degrade  降级：不间断的流量下依次停 etcd、kill 全部 Worker、冻结一个 Worker，每种故障统计故障前、故障中、恢复三段的
+//	         请求成败、延迟、Redis 压力和 SDK 状态；需要 -etcd、-workers 和带 {action}、{target} 的 -fault-cmd，不包含在 all 里
 //	all      compare、detect、full 都跑（默认，按默认参数约 20 分钟）
 //
 // 指定 -etcd 时不在本机起 Worker，demo-server 通过 etcd 发现已部署的 Worker（v0.3 的多 Worker 环境），
@@ -91,6 +93,10 @@ type config struct {
 	faultCmd     string   // failover：故障命令，{action} 换成 stop、kill、start、inspect
 	faultRuns    int
 	faultTimeout time.Duration
+
+	etcdContainer    string   // degrade：etcd 的容器名
+	workerContainers []string // degrade：Worker 的容器名，和 -workers 一一对应
+	degradePhase     time.Duration
 }
 
 func parseFlags(args []string) (config, error) {
@@ -136,17 +142,18 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&c.faultCmd, "fault-cmd", "", "failover：对最后一个 Worker 执行 docker 子命令的命令行，{action} 会换成 stop、kill、start、inspect，例如 ssh <主机> docker {action} guanlan-worker-2")
 	fs.IntVar(&c.faultRuns, "fault-runs", 3, "failover：docker stop 和 docker kill 各做几次")
 	fs.DurationVar(&c.faultTimeout, "fault-timeout", 30*time.Second, "failover：等待摘除、恢复、重新加入的最长时间")
+	fs.StringVar(&c.etcdContainer, "etcd-container", "guanlan-etcd", "degrade：etcd 的容器名，替换 -fault-cmd 里的 {target}")
+	var workerContainers string
+	fs.StringVar(&workerContainers, "worker-containers", "guanlan-worker-1,guanlan-worker-2", "degrade：Worker 的容器名，逗号分隔，和 -workers 一一对应")
+	fs.DurationVar(&c.degradePhase, "degrade-phase", 20*time.Second, "degrade：每种故障的故障前、故障中、恢复三段各统计多久")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
-	for _, w := range strings.Split(workers, ",") {
-		if w = strings.TrimSpace(w); w != "" {
-			c.workers = append(c.workers, w)
-		}
-	}
+	c.workers = splitList(workers)
+	c.workerContainers = splitList(workerContainers)
 	switch {
-	case !slices.Contains([]string{"all", "compare", "detect", "full", "memory", "failover"}, c.scenario):
-		return config{}, fmt.Errorf("-scenario must be all, compare, detect, full, memory or failover, got %q", c.scenario)
+	case !slices.Contains([]string{"all", "compare", "detect", "full", "memory", "failover", "degrade"}, c.scenario):
+		return config{}, fmt.Errorf("-scenario must be all, compare, detect, full, memory, failover or degrade, got %q", c.scenario)
 	case c.zipfS <= 1:
 		return config{}, errors.New("-zipf-s must be greater than 1")
 	case c.rate <= 0 || c.ids <= 1 || c.runs <= 0 || c.conc <= 0 || c.detectRuns <= 0 || c.burstRate <= 0:
@@ -165,12 +172,17 @@ func parseFlags(args []string) (config, error) {
 		return config{}, errors.New("-mem-duration / -mem-rotate * -mem-batch is too large for -ids: hot keys would run into the cold ids")
 	case c.instances < 1:
 		return config{}, errors.New("-instances must be positive")
-	case c.instances > 1 && c.scenario != "compare" && c.scenario != "failover":
-		return config{}, errors.New("-instances greater than 1 only works with -scenario compare or failover")
+	case c.instances > 1 && c.scenario != "compare" && c.scenario != "failover" && c.scenario != "degrade":
+		return config{}, errors.New("-instances greater than 1 only works with -scenario compare, failover or degrade")
 	case c.scenario == "failover" && (c.etcd == "" || len(c.workers) < 2):
 		return config{}, errors.New("-scenario failover needs -etcd and at least 2 -workers")
 	case c.scenario == "failover" && (!strings.Contains(c.faultCmd, "{action}") || c.faultRuns <= 0 || c.faultTimeout <= 0):
 		return config{}, errors.New("-scenario failover needs -fault-cmd containing {action}, and positive -fault-runs and -fault-timeout")
+	case c.scenario == "degrade" && (c.etcd == "" || len(c.workers) == 0 || len(c.workerContainers) != len(c.workers)):
+		return config{}, errors.New("-scenario degrade needs -etcd, -workers, and one -worker-containers entry per worker")
+	case c.scenario == "degrade" && (!strings.Contains(c.faultCmd, "{action}") || !strings.Contains(c.faultCmd, "{target}") ||
+		c.etcdContainer == "" || c.degradePhase <= 0):
+		return config{}, errors.New("-scenario degrade needs -fault-cmd containing {action} and {target}, -etcd-container and a positive -degrade-phase")
 	case c.etcd != "" && (c.scenario == "full" || c.scenario == "memory"):
 		// 这两个场景要求 Worker 从空白状态开始（full），或者要读本机 Worker 的调试接口（memory）。
 		return config{}, fmt.Errorf("-scenario %s needs the local worker, drop -etcd", c.scenario)
@@ -291,6 +303,13 @@ func run(ctx context.Context, cfg config) error {
 		}
 		runErr = err
 	}
+	if runErr == nil && cfg.includes("degrade") {
+		results, err := e.runDegrade(ctx, progress)
+		if len(results) > 0 {
+			writeDegrade(&b, results, cfg)
+		}
+		runErr = err
+	}
 	if runErr != nil {
 		fmt.Fprintf(&b, "**压测中止：** %v\n", runErr)
 	}
@@ -311,7 +330,7 @@ func (c config) includes(scenario string) bool {
 	if c.scenario == scenario {
 		return true
 	}
-	return c.scenario == "all" && scenario != "memory" && scenario != "failover" && (c.etcd == "" || scenario != "full")
+	return c.scenario == "all" && scenario != "memory" && scenario != "failover" && scenario != "degrade" && (c.etcd == "" || scenario != "full")
 }
 
 // writeHeader 输出报告开头：版本与环境、规则，以及对照实验的参数（只在跑了对照实验时）。

@@ -5,13 +5,16 @@
 // Worker 正常下线时撤销租约，key 立即删除；意外宕机时租约在 TTL 后过期，key 随之删除。
 //
 // SDK 主包不引用这个包，不用 etcd 的服务不会编译到 etcd 客户端。
-// 这个包不创建也不关闭 etcd 客户端，*clientv3.Client 由调用方管理。
+// 这个包不创建也不关闭 etcd 客户端，*clientv3.Client 由调用方管理；创建时建议传入 DialOptions()。
 package etcd
 
 import (
 	"context"
 	"log/slog"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 )
 
 const (
@@ -23,6 +26,19 @@ const (
 
 // retryDelay 是连不上 etcd 时重试的间隔。
 const retryDelay = time.Second
+
+// DialOptions 返回建议在创建 etcd 客户端时传入的 gRPC 选项（clientv3.Config.DialOptions）：
+// 把断线重连的等待上限从 gRPC 默认的 120 秒降到 1 秒。
+//
+// etcd 停了十几秒之后，默认的重连等待已经退避到好几秒；etcd 恢复后，Worker 要等这么久才能连回去续约，
+// 而 etcd 重启后只给租约重新计时一个 TTL（默认 5 秒），来不及续约的话 Worker 会被摘掉再重新注册，
+// 所有 SDK 的节点列表跟着抖动一次。SDK 一侧连回去得慢，节点列表也会晚一些更新。
+func DialOptions() []grpc.DialOption {
+	return []grpc.DialOption{grpc.WithConnectParams(grpc.ConnectParams{
+		Backoff:           backoff.Config{BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: time.Second},
+		MinConnectTimeout: 5 * time.Second,
+	})}
+}
 
 // Option 配置 NewDiscovery 和 Register。
 type Option func(*options)

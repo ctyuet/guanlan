@@ -101,7 +101,8 @@ func main() {
 		cli, err := clientv3.New(clientv3.Config{
 			Endpoints:   strings.Split(*etcdAddrs, ","),
 			DialTimeout: 5 * time.Second,
-			Logger:      zap.NewNop(), // 连接问题由注册的日志报告
+			DialOptions: guanlanetcd.DialOptions(), // etcd 恢复后尽快连回去续约
+			Logger:      zap.NewNop(),              // 连接问题由注册的日志报告
 		})
 		if err != nil {
 			logger.Error("etcd client", "err", err)

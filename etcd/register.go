@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
@@ -16,6 +17,10 @@ import (
 //
 // 它在后台每隔 TTL 的三分之一续约一次，而不是用 etcd 客户端自带的自动续约：
 // 每次续约前可以先自检（WithHealthCheck），自检不通过就不续约。
+//
+// 续约请求都发在同一条长期保持的流上，而不是每次新开一个请求（KeepAliveOnce）：etcd 优雅关闭时，
+// 有好几秒拒绝新请求、但已有的流照常处理，租约照常过期。每次新开请求的话，这几秒里续不上约，
+// 租约过期，key 被删除，删除事件还会通过 SDK 已有的 watch 流推出去，SDK 就把还活着的 Worker 摘掉了。
 // 租约丢失（etcd 重启、网络断开超过 TTL、自检失败一段时间）后，下一次检查会重新注册。
 type Registration struct {
 	cli  *clientv3.Client
@@ -30,6 +35,7 @@ type Registration struct {
 
 	// 以下只由后台协程写入；Close 在后台协程退出后读取。
 	lease clientv3.LeaseID
+	ka    *keepAliveStream // 续约用的流，出错后关闭，下次续约时重新打开
 	// renewedUntil 是租约最晚的到期时刻（UnixNano）：最近一次注册或续约成功的时刻加上 TTL。0 表示没有注册。
 	renewedUntil atomic.Int64
 }
@@ -96,6 +102,7 @@ func (r *Registration) Close(ctx context.Context) error {
 
 func (r *Registration) run(ctx context.Context) {
 	defer close(r.done)
+	defer r.closeStream()
 	interval := r.opts.ttl / 3
 	t := time.NewTimer(0) // 立即注册
 	defer t.Stop()
@@ -124,23 +131,102 @@ func (r *Registration) tick(parent context.Context, timeout time.Duration) {
 	}
 	if r.lease != 0 {
 		sent := time.Now() // 租约从 etcd 处理请求时算起，用发出请求的时刻估计到期时间，只会偏早
-		resp, err := r.cli.KeepAliveOnce(ctx, r.lease)
-		if err == nil {
-			r.renewedUntil.Store(sent.Add(time.Duration(resp.TTL) * time.Second).UnixNano())
+		ttl, err := r.renew(parent, ctx)
+		if err != nil {
+			if parent.Err() == nil {
+				r.opts.logger.Warn("etcd: renew lease failed, will retry", "key", r.key, "err", err)
+			}
+			return // 租约真的过期了的话，下一次续约会收到 TTL <= 0
+		}
+		if ttl > 0 {
+			r.renewedUntil.Store(sent.Add(time.Duration(ttl) * time.Second).UnixNano())
 			return
-		}
-		if parent.Err() != nil {
-			return // 正在 Close
-		}
-		if !errors.Is(err, rpctypes.ErrLeaseNotFound) {
-			r.opts.logger.Warn("etcd: renew lease failed, will retry", "key", r.key, "err", err)
-			return // 租约真的过期了的话，下一次会收到 ErrLeaseNotFound
 		}
 		r.opts.logger.Warn("etcd: lease expired, registering again", "key", r.key)
 		r.lease = 0
 		r.renewedUntil.Store(0)
 	}
 	r.register(ctx)
+}
+
+// renew 在续约流上续约一次，返回新的 TTL（秒），租约已经不存在时 TTL <= 0。
+// 流在 parent 结束前一直保持；出错或超时就关闭它，下次重新打开。
+func (r *Registration) renew(parent, ctx context.Context) (int64, error) {
+	if r.ka == nil {
+		ka, err := openKeepAlive(parent, r.cli)
+		if err != nil {
+			return 0, err
+		}
+		r.ka = ka
+	}
+	ttl, err := r.ka.keepAlive(ctx, r.lease)
+	if err != nil {
+		r.closeStream()
+	}
+	return ttl, err
+}
+
+func (r *Registration) closeStream() {
+	if r.ka != nil {
+		r.ka.close()
+		r.ka = nil
+	}
+}
+
+// keepAliveStream 是一条续约流：一次发一个请求，等到回复再发下一个。
+type keepAliveStream struct {
+	stream pb.Lease_LeaseKeepAliveClient
+	cancel context.CancelFunc
+	resps  chan *pb.LeaseKeepAliveResponse
+	err    error // recvLoop 退出的原因，resps 关闭之后才能读
+}
+
+func openKeepAlive(parent context.Context, cli *clientv3.Client) (*keepAliveStream, error) {
+	// WithRequireLeader：连着的 etcd 节点失去 leader 时中断这条流，下次换一个节点重开。
+	ctx, cancel := context.WithCancel(clientv3.WithRequireLeader(parent))
+	stream, err := pb.NewLeaseClient(cli.ActiveConnection()).LeaseKeepAlive(ctx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	ka := &keepAliveStream{stream: stream, cancel: cancel, resps: make(chan *pb.LeaseKeepAliveResponse, 1)}
+	go ka.recvLoop()
+	return ka, nil
+}
+
+func (ka *keepAliveStream) recvLoop() {
+	defer close(ka.resps)
+	for {
+		resp, err := ka.stream.Recv()
+		if err != nil {
+			ka.err = err
+			return
+		}
+		ka.resps <- resp // 一次只有一个请求在途，缓冲为 1 不会阻塞
+	}
+}
+
+// keepAlive 续约一次，返回新的 TTL；ctx 结束前没有收到回复就返回错误，调用方应关闭这条流。
+func (ka *keepAliveStream) keepAlive(ctx context.Context, id clientv3.LeaseID) (int64, error) {
+	if err := ka.stream.Send(&pb.LeaseKeepAliveRequest{ID: int64(id)}); err != nil {
+		return 0, err
+	}
+	select {
+	case resp, ok := <-ka.resps:
+		if !ok {
+			return 0, ka.err
+		}
+		return resp.TTL, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+// close 关闭流并等接收协程退出。
+func (ka *keepAliveStream) close() {
+	ka.cancel()
+	for range ka.resps {
+	}
 }
 
 func (r *Registration) register(ctx context.Context) {

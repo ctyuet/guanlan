@@ -27,18 +27,19 @@ type failoverResult struct {
 	lat        []int64 // 从发出故障命令到恢复（或超时）期间的请求耗时，纳秒，已排序
 }
 
-// faultCommand 把 -fault-cmd 里的 {action} 换成 docker 的子命令，按空白拆成参数执行（不经过 shell）。
-func (e *env) faultCommand(ctx context.Context, action string) *exec.Cmd {
-	args := strings.Fields(strings.ReplaceAll(e.cfg.faultCmd, "{action}", action))
-	return exec.CommandContext(ctx, args[0], args[1:]...)
+// runFault 对 failover 的目标执行 -fault-cmd，目标容器直接写在命令里。
+func (e *env) runFault(ctx context.Context, action string) (time.Duration, error) {
+	return e.runFaultOn(ctx, action, "")
 }
 
-func (e *env) runFault(ctx context.Context, action string) (time.Duration, error) {
+// runFaultOn 执行 -fault-cmd：{action} 换成 docker 的子命令，{target} 换成容器名，按空白拆成参数执行（不经过 shell）。
+func (e *env) runFaultOn(ctx context.Context, action, target string) (time.Duration, error) {
+	args := strings.Fields(strings.NewReplacer("{action}", action, "{target}", target).Replace(e.cfg.faultCmd))
 	start := time.Now()
-	out, err := e.faultCommand(ctx, action).CombinedOutput()
+	out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
 	took := time.Since(start)
 	if err != nil {
-		return took, fmt.Errorf("fault command %q: %v\n%s", action, err, strings.TrimSpace(string(out)))
+		return took, fmt.Errorf("fault command %q: %v\n%s", strings.Join(args[1:], " "), err, strings.TrimSpace(string(out)))
 	}
 	return took, nil
 }

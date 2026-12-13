@@ -47,9 +47,17 @@ type workerConn struct {
 	logger    *slog.Logger
 	onMessage func(addr string, msg *ServerMessage)
 
-	sendq     chan *guanlanpb.ClientMessage // 上报批次
-	connected atomic.Bool
-	dropped   atomic.Uint64 // 因断开或队列满而丢弃的上报批次数
+	sendq       chan *guanlanpb.ClientMessage // 上报批次
+	connected   atomic.Bool
+	dropped     atomic.Uint64  // 因断开或队列满而丢弃的上报批次数
+	droppedKeys atomic.Uint64  // 因为与这个 Worker 断开而没有上报的 key 数
+	keysLost    *atomic.Uint64 // 同上，同时计入 Client 的 DroppedKeys
+
+	// 可达性。建连接时算作不可达，直到第一次建好流。
+	stateMu     sync.Mutex
+	downSince   time.Time     // 当前这次不可达的开始时刻，连接正常时为零值
+	downTotal   time.Duration // 已经结束的不可达时段的累计
+	disconnects uint64        // 建好的流又断开的次数
 
 	invq      chan string    // 待发的失效 key，由 invalidateLoop 逐条发出
 	invFailed *atomic.Uint64 // 发送失败的失效消息，计入 Client 的 InvalidationDrops
@@ -61,8 +69,8 @@ type workerConn struct {
 	done      chan struct{}
 }
 
-func newWorkerConn(addr string, hello *guanlanpb.Hello, o options,
-	logger *slog.Logger, onMessage func(string, *ServerMessage), invFailed *atomic.Uint64) (*workerConn, error) {
+func newWorkerConn(addr string, hello *guanlanpb.Hello, o options, logger *slog.Logger,
+	onMessage func(string, *ServerMessage), keysLost, invFailed *atomic.Uint64) (*workerConn, error) {
 	cc, err := grpc.NewClient(addr, dialOptions(o)...)
 	if err != nil {
 		return nil, err
@@ -78,6 +86,8 @@ func newWorkerConn(addr string, hello *guanlanpb.Hello, o options,
 		logger:    logger.With("worker", addr),
 		onMessage: onMessage,
 		sendq:     make(chan *guanlanpb.ClientMessage, sendQueueSize),
+		keysLost:  keysLost,
+		downSince: time.Now(),
 		invq:      make(chan string, invalidateQueueSize),
 		invFailed: invFailed,
 		invDone:   make(chan struct{}),
@@ -147,11 +157,12 @@ func (wc *workerConn) isClosing() bool {
 
 // send 把消息交给发送协程，不会阻塞，返回是否放入了队列。
 //
-// 与 Worker 断开期间直接丢弃；队列满时丢弃最旧的一条，保证调用方永远不会被阻塞。
-// 热度是统计值，少量丢失可以接受。
+// 与 Worker 断开期间直接丢弃，计入这个 Worker 的丢弃 key 数；队列满时丢弃最旧的一条，
+// 保证调用方永远不会被阻塞。热度是统计值，少量丢失可以接受。
 func (wc *workerConn) send(msg *guanlanpb.ClientMessage) bool {
 	if !wc.connected.Load() {
 		wc.dropped.Add(1)
+		wc.loseKeys(msg)
 		return false
 	}
 	for {
@@ -273,10 +284,10 @@ func (wc *workerConn) serve(ctx context.Context) (time.Duration, error) {
 	}
 
 	connectedAt := time.Now()
-	wc.connected.Store(true)
+	wc.markUp(connectedAt)
 	wc.logger.Info("connected to worker")
 	defer func() {
-		wc.connected.Store(false)
+		wc.markDown(time.Now())
 		wc.drainQueue()
 	}()
 
@@ -347,12 +358,62 @@ func (wc *workerConn) recvLoop(stream guanlanpb.Guanlan_ChannelClient) error {
 func (wc *workerConn) drainQueue() {
 	for {
 		select {
-		case <-wc.sendq:
+		case msg := <-wc.sendq:
 			wc.dropped.Add(1)
+			wc.loseKeys(msg)
 		default:
 			return
 		}
 	}
+}
+
+// loseKeys 记下因为断开而没有上报的 key 数。
+func (wc *workerConn) loseKeys(msg *guanlanpb.ClientMessage) {
+	n := uint64(len(msg.GetReport().GetCounts()))
+	wc.droppedKeys.Add(n)
+	wc.keysLost.Add(n)
+}
+
+// markUp 在流建好时调用：结束当前这次不可达，累计它的时长。
+func (wc *workerConn) markUp(now time.Time) {
+	wc.stateMu.Lock()
+	if !wc.downSince.IsZero() {
+		wc.downTotal += now.Sub(wc.downSince)
+		wc.downSince = time.Time{}
+	}
+	wc.stateMu.Unlock()
+	wc.connected.Store(true)
+}
+
+// markDown 在流断开时调用：开始一次新的不可达。
+func (wc *workerConn) markDown(now time.Time) {
+	wc.connected.Store(false)
+	wc.stateMu.Lock()
+	wc.downSince = now
+	wc.disconnects++
+	wc.stateMu.Unlock()
+}
+
+// stats 返回这条连接的状态。
+func (wc *workerConn) stats(now time.Time) WorkerStats {
+	wc.stateMu.Lock()
+	downSince, total, disconnects := wc.downSince, wc.downTotal, wc.disconnects
+	wc.stateMu.Unlock()
+	st := WorkerStats{
+		Addr:            wc.addr,
+		Connected:       downSince.IsZero(),
+		DownSince:       downSince,
+		Disconnects:     disconnects,
+		DroppedKeys:     wc.droppedKeys.Load(),
+		DroppedMessages: wc.dropped.Load(),
+	}
+	if !downSince.IsZero() {
+		down := now.Sub(downSince)
+		st.DownMs = down.Milliseconds()
+		total += down
+	}
+	st.DownTotalMs = total.Milliseconds()
+	return st
 }
 
 // recvCause 在 Send 返回 io.EOF 时，从 Recv 取出流结束的真正原因。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -40,18 +41,8 @@ func TestDemoStatsAdd(t *testing.T) {
 	stats := func(get, local uint64, hot, workers int) demoStats {
 		var s demoStats
 		s.Requests.Get, s.Layers.Local = get, local
-		s.SDK = &struct {
-			HotKeys     int    `json:"hot_keys"`
-			Entries     int    `json:"entries"`
-			LocalHits   uint64 `json:"local_hits"`
-			LocalMisses uint64 `json:"local_misses"`
-			Evictions   uint64 `json:"evictions"`
-			Rejections  uint64 `json:"rejections"`
-			Expired     uint64 `json:"expired"`
-
-			Workers          int `json:"workers"`
-			ConnectedWorkers int `json:"connected_workers"`
-		}{HotKeys: hot, LocalMisses: get - local, Workers: workers, ConnectedWorkers: workers}
+		s.SDK = &sdkStats{HotKeys: hot, LocalMisses: get - local, Workers: workers, ConnectedWorkers: workers,
+			LongestDownMs: int64(10 * workers), DroppedKeys: get}
 		return s
 	}
 	var sum demoStats
@@ -61,7 +52,7 @@ func TestDemoStatsAdd(t *testing.T) {
 	if sum.Requests.Get != 300 || sum.Layers.Local != 210 || sum.SDK.LocalMisses != 90 {
 		t.Fatalf("sum = %+v, sdk %+v", sum, *sum.SDK)
 	}
-	if sum.SDK.HotKeys != 7 || sum.SDK.Workers != 1 || sum.SDK.ConnectedWorkers != 1 {
+	if sum.SDK.HotKeys != 7 || sum.SDK.Workers != 1 || sum.SDK.ConnectedWorkers != 1 || sum.SDK.LongestDownMs != 20 || sum.SDK.DroppedKeys != 300 {
 		t.Fatalf("hot keys should be the max and workers the min: %+v", *sum.SDK)
 	}
 	if a.SDK.LocalMisses != 40 {
@@ -123,6 +114,55 @@ func TestWriteFailover(t *testing.T) {
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report misses %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestParseFlagsDegrade(t *testing.T) {
+	degrade := []string{"-scenario", "degrade", "-etcd", "10.0.0.5:2379", "-workers", "10.0.0.5:7700,10.0.0.5:7710",
+		"-fault-cmd", "ssh host docker {action} {target}", "-instances", "3"}
+	c, err := parseFlags(degrade)
+	if err != nil || !c.includes("degrade") || c.includes("failover") || c.etcdContainer != "guanlan-etcd" ||
+		len(c.workerContainers) != 2 || c.degradePhase != 20*time.Second {
+		t.Fatalf("degrade: %+v, %v", c, err)
+	}
+	if c, _ := parseFlags(nil); c.includes("degrade") {
+		t.Fatal("-scenario all should not include degrade")
+	}
+	faults := (&env{cfg: c}).degradeFaults()
+	if len(faults) != 3 || len(faults[1].down) != 2 || faults[1].down[1] != (faultStep{"kill", "guanlan-worker-2"}) ||
+		faults[2].down[0] != (faultStep{"pause", "guanlan-worker-2"}) {
+		t.Fatalf("faults = %+v", faults)
+	}
+	for _, args := range [][]string{
+		append(slices.Clone(degrade), "-fault-cmd", "ssh host docker {action} guanlan-etcd"), // 没有 {target}
+		append(slices.Clone(degrade), "-worker-containers", "only-one"),                      // 和 -workers 对不上
+		append(slices.Clone(degrade), "-degrade-phase", "0s"),
+		degrade[:2], // 缺 -etcd 和 -workers
+	} {
+		if _, err := parseFlags(args); err == nil {
+			t.Errorf("parseFlags(%q) accepted invalid flags", args)
+		}
+	}
+}
+
+func TestWriteDegrade(t *testing.T) {
+	cfg := config{workers: []string{"a:1", "b:2"}, instances: 3, rate: 3000, degradePhase: 20 * time.Second}
+	results := []degradeResult{{fault: "全部 Worker 宕机", phases: []degradePhase{
+		{name: "故障中", recovered: -1, ok: 60000, lat: []int64{1e6, 2e6}, seconds: 20, redisCmds: 40000,
+			gets: 60000, localHits: 30000, droppedKeys: 1234, minWorkers: 0, minConnected: 0, maxDownMs: 5100},
+		{name: "恢复", recovered: 1500 * time.Millisecond, ok: 60000, failed: 1, lat: []int64{1e6}, seconds: 20,
+			minWorkers: 0, minConnected: 0, maxDownMs: 300},
+	}}}
+	var b strings.Builder
+	writeDegrade(&b, results, cfg)
+	out := b.String()
+	for _, want := range []string{
+		"| 全部 Worker 宕机 | 故障中 | 60000 | 0 / 0 | 1.000 | 2.000 | 2.000 | 50.0% | 2000 | 0 / 0 | 5100 | 1234 |  |",
+		"| 全部 Worker 宕机 | 恢复 | 60001 | 1 / 0 | 1.000 | 1.000 | 1.000 | – | 0 | 0 / 0 | 300 | 0 | 1500 |",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("report missing %q:\n%s", want, out)
 		}
 	}
 }

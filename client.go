@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,7 +45,7 @@ type Client struct {
 	reportBatches atomic.Uint64
 	reportedKeys  atomic.Uint64
 	oversizeKeys  atomic.Uint64 // 超过 MaxKeyLen、没有上报的 key 数
-	droppedKeys   atomic.Uint64 // 没有可用 Worker 或与归属 Worker 断开而丢弃的 key 数
+	droppedKeys   atomic.Uint64 // 没有可用 Worker 或与归属 Worker 断开而丢弃的 key 数，连接也会计入
 	workerChanges atomic.Uint64 // 节点集合变化（哈希环重建）的次数
 	workersAt     atomic.Int64  // 最近一次节点集合变化的时刻（UnixNano），0 表示还没收到过列表
 
@@ -202,8 +203,11 @@ func (c *Client) flush() {
 		wc := c.conns[addr]
 		for _, b := range bs {
 			msg := &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Report{Report: &guanlanpb.ReportBatch{Counts: b}}}
-			if wc == nil || !wc.send(msg) {
+			if wc == nil {
 				c.droppedKeys.Add(uint64(len(b)))
+				continue
+			}
+			if !wc.send(msg) { // 与它断开，send 已经计入丢弃
 				continue
 			}
 			c.reportBatches.Add(1)
@@ -275,7 +279,7 @@ func (c *Client) syncConns(want []string) (stale []*workerConn) {
 		if _, ok := c.conns[addr]; ok {
 			continue
 		}
-		wc, err := newWorkerConn(addr, c.hello(), c.opts, c.logger, c.handleServerMessage, &c.invalidationDrops)
+		wc, err := newWorkerConn(addr, c.hello(), c.opts, c.logger, c.handleServerMessage, &c.droppedKeys, &c.invalidationDrops)
 		if err != nil {
 			c.logger.Error("create worker connection", "worker", addr, "err", err)
 			continue
@@ -428,14 +432,19 @@ func (c *Client) Stats() Stats {
 	if ns := c.workersAt.Load(); ns != 0 {
 		st.WorkersChangedAt = time.Unix(0, ns)
 	}
+	now := time.Now()
 	c.mu.Lock()
 	for _, wc := range c.conns {
-		st.DroppedMessages += wc.dropped.Load()
-		if wc.connected.Load() {
+		ws := wc.stats(now)
+		st.WorkerConns = append(st.WorkerConns, ws)
+		st.DroppedMessages += ws.DroppedMessages
+		if ws.Connected {
 			st.ConnectedWorkers++
 		}
+		st.LongestDownMs = max(st.LongestDownMs, ws.DownMs)
 	}
 	c.mu.Unlock()
+	slices.SortFunc(st.WorkerConns, func(a, b WorkerStats) int { return strings.Compare(a.Addr, b.Addr) })
 	for _, lc := range c.localCaches() {
 		lc.addStats(&st)
 	}

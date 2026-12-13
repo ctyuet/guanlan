@@ -142,21 +142,26 @@ type demoStats struct {
 		Redis uint64 `json:"redis"`
 		DB    uint64 `json:"db"`
 	} `json:"layers"`
-	SDK *struct {
-		HotKeys     int    `json:"hot_keys"`
-		Entries     int    `json:"entries"`
-		LocalHits   uint64 `json:"local_hits"`
-		LocalMisses uint64 `json:"local_misses"`
-		Evictions   uint64 `json:"evictions"`
-		Rejections  uint64 `json:"rejections"`
-		Expired     uint64 `json:"expired"`
-
-		Workers          int `json:"workers"`
-		ConnectedWorkers int `json:"connected_workers"`
-	} `json:"sdk"`
+	SDK *sdkStats `json:"sdk"`
 }
 
-// allDemoStats 读取所有 demo-server 的计数并加起来；热 key 数取最大值，Worker 数取最小值。
+// sdkStats 是 demo-server /debug/stats 里 SDK 部分压测用到的字段。
+type sdkStats struct {
+	HotKeys     int    `json:"hot_keys"`
+	Entries     int    `json:"entries"`
+	LocalHits   uint64 `json:"local_hits"`
+	LocalMisses uint64 `json:"local_misses"`
+	Evictions   uint64 `json:"evictions"`
+	Rejections  uint64 `json:"rejections"`
+	Expired     uint64 `json:"expired"`
+
+	Workers          int    `json:"workers"`
+	ConnectedWorkers int    `json:"connected_workers"`
+	LongestDownMs    int64  `json:"longest_down_ms"`
+	DroppedKeys      uint64 `json:"dropped_keys"`
+}
+
+// allDemoStats 读取所有 demo-server 的计数并加起来；热 key 数和最长不可达时长取最大值，Worker 数取最小值。
 func (e *env) allDemoStats(ctx context.Context) (demoStats, error) {
 	var sum demoStats
 	for i := range e.cfg.instances {
@@ -193,6 +198,8 @@ func (d *demoStats) add(o demoStats) {
 	s.Expired += o.SDK.Expired
 	s.Workers = min(s.Workers, o.SDK.Workers)
 	s.ConnectedWorkers = min(s.ConnectedWorkers, o.SDK.ConnectedWorkers)
+	s.LongestDownMs = max(s.LongestDownMs, o.SDK.LongestDownMs)
+	s.DroppedKeys += o.SDK.DroppedKeys
 }
 
 func (e *env) getJSON(ctx context.Context, url string, v any) error {

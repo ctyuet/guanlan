@@ -64,6 +64,10 @@ go -C bench run . -redis <HOST_IP>:6379 -etcd <HOST_IP>:2379 -instances 3 -scena
 go -C bench run . -redis <HOST_IP>:6379 -etcd <HOST_IP>:2379 -instances 3 -scenario failover \
   -workers <HOST_IP>:7700,<HOST_IP>:7710 -fault-cmd "ssh <主机> docker {action} guanlan-worker-2"
 
+# 降级：不间断的流量下依次停 etcd、kill 全部 Worker、冻结一个 Worker，看请求是否受影响
+go -C bench run . -redis <HOST_IP>:6379 -etcd <HOST_IP>:2379 -instances 3 -scenario degrade \
+  -workers <HOST_IP>:7700,<HOST_IP>:7710 -fault-cmd "ssh <主机> docker {action} {target}"
+
 # 失效广播延迟：同一进程里 3 个 SDK 实例轮流 Invalidate，逐级加上后台上报
 go -C bench run ./invalidate -workers <HOST_IP>:7700,<HOST_IP>:7710
 ```

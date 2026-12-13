@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -266,7 +267,8 @@ func TestCloseGivesUpOnUnresponsiveWorker(t *testing.T) {
 }
 
 func TestSendDropsWhenDisconnectedOrFull(t *testing.T) {
-	wc := &workerConn{sendq: make(chan *guanlanpb.ClientMessage, 2)}
+	var lost atomic.Uint64
+	wc := &workerConn{sendq: make(chan *guanlanpb.ClientMessage, 2), keysLost: &lost}
 	msg := func(key string) *guanlanpb.ClientMessage {
 		return &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Report{Report: &guanlanpb.ReportBatch{Counts: []*guanlanpb.KeyCount{{Key: key, Count: 1}}}}}
 	}
@@ -277,6 +279,9 @@ func TestSendDropsWhenDisconnectedOrFull(t *testing.T) {
 	if got := wc.dropped.Load(); got != 1 {
 		t.Fatalf("dropped = %d, want 1", got)
 	}
+	if wc.droppedKeys.Load() != 1 || lost.Load() != 1 {
+		t.Fatalf("dropped keys = %d, client lost %d; want 1 and 1", wc.droppedKeys.Load(), lost.Load())
+	}
 
 	wc.connected.Store(true)
 	for _, k := range []string{"b", "c", "d"} {
@@ -284,9 +289,9 @@ func TestSendDropsWhenDisconnectedOrFull(t *testing.T) {
 			t.Fatalf("send(%s) failed while connected", k)
 		}
 	}
-	// 队列长度为 2：放入 d 时丢弃了最旧的 b。
-	if got := wc.dropped.Load(); got != 2 {
-		t.Fatalf("dropped = %d, want 2", got)
+	// 队列长度为 2：放入 d 时丢弃了最旧的 b。队列满不是断开，不计入丢弃的 key。
+	if got := wc.dropped.Load(); got != 2 || wc.droppedKeys.Load() != 1 {
+		t.Fatalf("dropped = %d, dropped keys %d; want 2 and 1", got, wc.droppedKeys.Load())
 	}
 	for _, want := range []string{"c", "d"} {
 		if got := (<-wc.sendq).GetReport().GetCounts()[0].GetKey(); got != want {
