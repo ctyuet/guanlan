@@ -393,3 +393,40 @@ func BenchmarkDetectorSweep(b *testing.B) {
 		})
 	}
 }
+
+// TestDetectorSetRules：换规则后阈值立即生效；窗口长度变了的 key 换成新窗口，之前的计数清零。
+func TestDetectorSetRules(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 300, "item:2", 300))
+	if sent := td.takeSent(); len(sent) != 0 {
+		t.Fatalf("pushed %v below the threshold", sent)
+	}
+
+	lower := []registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: 400, HotTTLMs: 60_000, ValueTTLMs: 10_000}}
+	td.SetRules(lower)
+	td.OnReport(report("demo", "item:1", 100)) // 300+100 达到新阈值 400
+	if sent := td.takeSent(); len(sent) != 1 || len(sent[0].keys) != 1 || sent[0].keys[0].GetKey() != "item:1" {
+		t.Fatalf("pushed %v, want item:1 under the new threshold", sent)
+	}
+
+	longer := []registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 2000, Threshold: 400, HotTTLMs: 60_000, ValueTTLMs: 10_000}}
+	td.SetRules(longer)
+	td.OnReport(report("demo", "item:2", 100)) // 换了窗口，之前的 300 不算
+	if sent := td.takeSent(); len(sent) != 0 {
+		t.Fatalf("pushed %v, want the old counts dropped with the old window", sent)
+	}
+	td.advance(1500 * time.Millisecond) // 新窗口 2 秒，1.5 秒前的 100 还在
+	td.OnReport(report("demo", "item:2", 300))
+	if sent := td.takeSent(); len(sent) != 1 || sent[0].keys[0].GetKey() != "item:2" {
+		t.Fatalf("pushed %v, want item:2 within the 2s window", sent)
+	}
+
+	td.SetRules(nil)
+	td.OnReport(report("demo", "item:3", 1000))
+	if sent := td.takeSent(); len(sent) != 0 {
+		t.Fatalf("pushed %v with no rules", sent)
+	}
+	if st := td.Stats(); st.Rules != 0 || st.RuleUpdates != 4 {
+		t.Fatalf("rules %d, rule updates %d; want 0 and 4", st.Rules, st.RuleUpdates)
+	}
+}

@@ -75,3 +75,11 @@ func TestIdle(t *testing.T) {
 		t.Fatalf("at 1400ms: Idle = %v, Sum = %d, want idle and 0", w.Idle(at(1400)), w.Sum(at(1400)))
 	}
 }
+
+func TestSize(t *testing.T) {
+	for _, size := range []time.Duration{time.Second, 2500 * time.Millisecond, 60 * time.Second} {
+		if got := New(size, 0).Size(); got != size {
+			t.Errorf("New(%v).Size() = %v", size, got)
+		}
+	}
+}

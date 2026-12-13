@@ -99,3 +99,36 @@ func TestLoadRulesFileAndStaticRuleSource(t *testing.T) {
 		t.Fatal("NewStaticRuleSource accepted an invalid rule")
 	}
 }
+
+func TestParseAppRules(t *testing.T) {
+	rules, err := ParseAppRules("demo", []byte(`[
+		{"prefix":"item:","window_ms":1000,"threshold":500,"hot_ttl_ms":60000,"value_ttl_ms":10000},
+		{"app":"demo","prefix":"user:","window_ms":1000,"threshold":50,"hot_ttl_ms":60000,"value_ttl_ms":10000}
+	]`))
+	if err != nil {
+		t.Fatalf("ParseAppRules: %v", err)
+	}
+	if len(rules) != 2 || rules[0].App != "demo" || rules[1].App != "demo" || rules[1].Threshold != 50 {
+		t.Fatalf("rules = %+v", rules)
+	}
+	if rules, err := ParseAppRules("demo", []byte(`[]`)); err != nil || len(rules) != 0 {
+		t.Fatalf("empty array: %v, %v", rules, err)
+	}
+
+	for name, data := range map[string]string{
+		"other app":     `[{"app":"other","prefix":"item:","window_ms":1000,"threshold":500,"hot_ttl_ms":60000,"value_ttl_ms":10000}]`,
+		"unknown field": `[{"prefix":"item:","window":1000,"threshold":500,"hot_ttl_ms":60000,"value_ttl_ms":10000}]`,
+		"invalid rule":  `[{"prefix":"item:","window_ms":1000,"threshold":0,"hot_ttl_ms":60000,"value_ttl_ms":10000}]`,
+		"duplicate": `[{"prefix":"item:","window_ms":1000,"threshold":500,"hot_ttl_ms":60000,"value_ttl_ms":10000},
+			{"prefix":"item:","window_ms":1000,"threshold":50,"hot_ttl_ms":60000,"value_ttl_ms":10000}]`,
+		"not json":      `threshold=500`,
+		"trailing data": `[] []`,
+	} {
+		if _, err := ParseAppRules("demo", []byte(data)); err == nil {
+			t.Errorf("%s: ParseAppRules accepted %s", name, data)
+		}
+	}
+	if _, err := ParseAppRules("", []byte(`[]`)); err == nil {
+		t.Error("ParseAppRules accepted an empty app")
+	}
+}

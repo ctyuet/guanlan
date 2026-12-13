@@ -51,6 +51,9 @@ func (w *Window) Idle(now time.Time) bool {
 	return w.newest <= w.epoch(now)-int64(len(w.buckets))
 }
 
+// Size 返回窗口长度：桶长乘以桶数。
+func (w *Window) Size() time.Duration { return time.Duration(w.bucketNanos * int64(len(w.buckets))) }
+
 // Sum 返回 now 时刻窗口内的总数。
 func (w *Window) Sum(now time.Time) uint64 { return w.sum(w.epoch(now)) }
 

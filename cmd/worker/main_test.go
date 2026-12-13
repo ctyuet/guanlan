@@ -382,3 +382,85 @@ func TestRunWithEtcd(t *testing.T) {
 		t.Fatalf("%d keys left under %s after shutdown, want 0", n, prefix)
 	}
 }
+
+// chanRuleSource 把写进 channel 的规则转推给 Worker，模拟 etcd 规则来源。
+type chanRuleSource chan []registry.Rule
+
+func (c chanRuleSource) Watch(ctx context.Context) <-chan []registry.Rule {
+	out := make(chan []registry.Rule)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case rs := <-c:
+				select {
+				case out <- rs:
+				case <-ctx.Done():
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// TestRunWaitsForRules：规则来源迟迟不推送时，Worker 等一会儿就先启动、不判热；规则到了以后立即生效。
+func TestRunWaitsForRules(t *testing.T) {
+	src := make(chanRuleSource)
+	cfg := config{
+		ruleSource:       src,
+		ruleStatus:       func() any { return map[string]string{"source": "test"} },
+		initialRulesWait: 50 * time.Millisecond,
+		shutdownTimeout:  shutdownTimeout,
+	}
+	addr, debugAddr, _, _ := startRunConfig(t, cfg, true)
+
+	hc := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	stats := func() worker.DebugStats {
+		t.Helper()
+		resp, err := hc.Get("http://" + debugAddr + "/debug/stats")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var st worker.DebugStats
+		if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	waitFor := func(what string, ok func(worker.DebugStats) bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if ok(stats()) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s: %+v", what, stats().Detector)
+			}
+		}
+	}
+
+	stream := openChannel(t, addr)
+	report := &guanlanpb.ClientMessage{Body: &guanlanpb.ClientMessage_Report{Report: &guanlanpb.ReportBatch{
+		Counts: []*guanlanpb.KeyCount{{Key: "item:1", Count: 600}},
+	}}}
+	if err := stream.Send(report); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("the report to be ignored without rules", func(st worker.DebugStats) bool { return st.Detector.IgnoredKeys == 1 })
+
+	src <- []registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: 500, HotTTLMs: 60_000, ValueTTLMs: 10_000}}
+	waitFor("the rules to take effect", func(st worker.DebugStats) bool { return st.Detector.Rules == 1 })
+	if err := stream.Send(report); err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := stream.Recv(); err != nil || len(msg.GetHot().GetKeys()) != 1 {
+		t.Fatalf("waiting for the hot key push: %v, %v", msg, err)
+	}
+	if st := stats(); st.RuleSource == nil || st.Detector.RuleUpdates != 2 {
+		t.Fatalf("rule source %v, rule updates %d; want the source status and 2 updates", st.RuleSource, st.Detector.RuleUpdates)
+	}
+}

@@ -85,6 +85,12 @@ items.Invalidate("42") // 数据更新之后调用：删除本实例的本地副
 
 部署多个 Worker 时，用 etcd 发现它们：把 `WithWorkers` 换成 `guanlan.WithDiscovery(etcd.NewDiscovery(etcdCli))`（`github.com/ctyuet/guanlan/etcd`），Worker 启动时加 `-etcd` 参数注册自己。Worker 增减时 SDK 自动重建哈希环，不需要重启业务服务。
 
+规则也可以放在 etcd 里：Worker 把 `-rules` 换成 `-rules-from-etcd`，每个应用的规则是一个 key，改了立即生效，不用重启 Worker：
+
+```bash
+etcdctl put /guanlan/rules/demo '[{"prefix":"item:","window_ms":1000,"threshold":500,"hot_ttl_ms":60000,"value_ttl_ms":10000}]'
+```
+
 ### 3. 看效果
 
 猛打一个 key，看它多久被判热：
@@ -114,7 +120,7 @@ go -C bench run . -redis 127.0.0.1:6379 -scenario compare -runs 1 -warmup 10s -d
 v0.3，Worker 集群：多个 Worker 通过 etcd 注册和发现，下线、宕机时自动切换。部署说明见 [deploy/worker](deploy/worker/README.md)。
 
 - **已实现：** 访问计数聚合与批量上报、一致性哈希路由、滑动窗口判热、推送与续期、新连接全量下发、断线重连；本地缓存（容量上限、值的独立有效期、按热度采样淘汰、过期清理）、`GetOrLoad` 与 singleflight；`Stats()`、事件钩子、Worker 调试接口；etcd 服务发现（`WithDiscovery` 加 `etcd` 子包）、Worker 注册与续约前自检、优雅下线；演示服务、端到端压测器和 Worker 吞吐压测器。
-- **还没做：** etcd 版规则、降级（v0.4）；性能优化（v0.5）；Prometheus 指标（v1.0）。完整列表见 [design.md 第 8 节](docs/design.md#8-实现状态)。
+- **还没做：** 降级（v0.4）；性能优化（v0.5）；Prometheus 指标（v1.0）。完整列表见 [design.md 第 8 节](docs/design.md#8-实现状态)。
 - **适用范围：** 能容忍秒级不一致的读多写少数据，例如商品详情、文章内容、配置。库存、余额这类必须强一致的数据不要放进本地缓存。
 
 ## 开发

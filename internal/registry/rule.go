@@ -91,6 +91,36 @@ func ParseRules(data []byte) ([]Rule, error) {
 	return rules, nil
 }
 
+// ParseAppRules 解析一个应用的规则：格式和 ParseRules 相同，app 字段可以省略，省略时填成 app；
+// 写了 app 字段但和 app 不一致的视为错误。空数组表示这个应用没有规则。
+func ParseAppRules(app string, data []byte) ([]Rule, error) {
+	if app == "" {
+		return nil, errors.New("parse rules: app is empty")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var rules []Rule
+	if err := dec.Decode(&rules); err != nil {
+		return nil, fmt.Errorf("parse rules: %w", err)
+	}
+	if dec.More() {
+		return nil, errors.New("parse rules: unexpected data after the rule array")
+	}
+	for i := range rules {
+		switch rules[i].App {
+		case "":
+			rules[i].App = app
+		case app:
+		default:
+			return nil, fmt.Errorf("rules[%d]: app %q does not match %q", i, rules[i].App, app)
+		}
+	}
+	if err := ValidateRules(rules); err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
 // LoadRulesFile 从文件加载规则，格式见 ParseRules。
 func LoadRulesFile(path string) ([]Rule, error) {
 	data, err := os.ReadFile(path)

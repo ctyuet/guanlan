@@ -63,6 +63,9 @@ type Detector struct {
 	counted  atomic.Uint64 // 匹配规则、计入窗口的 key 条数
 	ignored  atomic.Uint64 // 没有匹配规则、直接丢弃的 key 条数
 
+	ruleUpdates atomic.Uint64 // 规则被替换的次数，包括创建时的第一次
+	ruleCount   atomic.Int64  // 当前的规则条数
+
 	sweeps        atomic.Uint64
 	reclaimed     atomic.Uint64 // 回收的窗口数
 	expiredHot    atomic.Uint64 // 清理掉的过期热 key 状态数
@@ -84,9 +87,13 @@ func NewDetector(rules []registry.Rule, logger *slog.Logger) *Detector {
 	return d
 }
 
-// SetRules 替换判热规则。已有的窗口保留原来的窗口长度。
+// SetRules 替换判热规则，下一批上报就按新规则统计。阈值和有效期立即生效；
+// 窗口长度变了的 key 在下一次上报时换成新长度的窗口，之前的计数清零。
+// 已经判热的 key 保持到期时间不变，续期时才用新的有效期。
 func (d *Detector) SetRules(rules []registry.Rule) {
 	d.rules.Store(registry.NewRuleSet(rules))
+	d.ruleUpdates.Add(1)
+	d.ruleCount.Store(int64(len(rules)))
 }
 
 // SetBroadcast 设置判热后的广播函数，通常是 Server.Broadcast。必须在开始服务之前调用。
@@ -117,7 +124,7 @@ func (d *Detector) OnReport(app string, counts []*guanlanpb.KeyCount) {
 
 		s.mu.Lock()
 		w := s.windows[k]
-		if w == nil {
+		if w == nil || w.Size() != rule.Window() {
 			w = window.New(rule.Window(), 0)
 			s.windows[k] = w
 		}
@@ -276,6 +283,8 @@ type DetectorStats struct {
 	Renewed     uint64 `json:"renewed"`      // 续期推送的次数
 	CountedKeys uint64 `json:"counted_keys"` // 匹配规则、计入窗口的 key 条数
 	IgnoredKeys uint64 `json:"ignored_keys"` // 没有匹配规则、直接丢弃的 key 条数
+	Rules       int    `json:"rules"`        // 当前的规则条数
+	RuleUpdates uint64 `json:"rule_updates"` // 规则被替换的次数，包括启动时的第一次
 
 	Sweeps           uint64  `json:"sweeps"`             // 回收的次数
 	ReclaimedWindows uint64  `json:"reclaimed_windows"`  // 回收的窗口数（窗口内已经没有计数）
@@ -291,6 +300,8 @@ func (d *Detector) Stats() DetectorStats {
 		Renewed:     d.renewed.Load(),
 		CountedKeys: d.counted.Load(),
 		IgnoredKeys: d.ignored.Load(),
+		Rules:       int(d.ruleCount.Load()),
+		RuleUpdates: d.ruleUpdates.Load(),
 
 		Sweeps:           d.sweeps.Load(),
 		ReclaimedWindows: d.reclaimed.Load(),

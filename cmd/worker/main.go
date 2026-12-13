@@ -11,6 +11,9 @@
 //
 //	go run ./cmd/worker -addr :7700 -rules examples/rules.json -etcd 127.0.0.1:2379 -advertise 127.0.0.1:7700
 //
+// 再加上 -rules-from-etcd 时，规则改从 etcd 读取（不再用 -rules），在 etcd 里改了规则立即生效，不用重启。
+// 每个应用一个 key，格式见 internal/etcdrules。启动时最多等 5 秒读取规则，读不到就先不判热，读到后再生效。
+//
 // 收到 Ctrl+C 或 SIGTERM（docker stop）时先撤销注册，等 -deregister-wait 让 SDK 切换到其他 Worker，再关闭。
 // 每次续约前先自检：通过本机回环地址连接自己的 gRPC 端口走一遍连接流程，不通就不续约，
 // 进程还在、但已经无法服务的 Worker 会在租约 TTL 后被摘除。
@@ -39,6 +42,7 @@ import (
 
 	guanlanpb "github.com/ctyuet/guanlan/api/proto"
 	guanlanetcd "github.com/ctyuet/guanlan/etcd"
+	"github.com/ctyuet/guanlan/internal/etcdrules"
 	"github.com/ctyuet/guanlan/internal/registry"
 	"github.com/ctyuet/guanlan/internal/worker"
 )
@@ -47,6 +51,8 @@ func main() {
 	addr := flag.String("addr", ":7700", "gRPC 监听地址")
 	debugAddr := flag.String("debug-addr", "127.0.0.1:7701", "调试接口的 HTTP 监听地址，为空则不开启")
 	rulesPath := flag.String("rules", "", "判热规则 JSON 文件路径")
+	rulesFromEtcd := flag.Bool("rules-from-etcd", false, "从 etcd 读取判热规则并监听变化，需要同时指定 -etcd，不能和 -rules 一起用")
+	etcdRulesPrefix := flag.String("etcd-rules-prefix", etcdrules.DefaultPrefix, "规则在 etcd 里的 key 前缀，后面接应用名")
 	sweepInterval := flag.Duration("sweep-interval", 10*time.Second, "回收空闲窗口的间隔：窗口内已经没有计数的 key 不再占内存；0 表示不回收")
 	shutdownTimeout := flag.Duration("shutdown-timeout", 5*time.Second, "优雅关闭的最长等待时间，超时后强制关闭")
 	etcdAddrs := flag.String("etcd", "", "etcd 地址，多个用逗号分隔；为空则不注册（单机形态）")
@@ -64,6 +70,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if *rulesFromEtcd && (*etcdAddrs == "" || *rulesPath != "") {
+		logger.Error("-rules-from-etcd needs -etcd and cannot be used with -rules")
+		os.Exit(1)
+	}
 	rules, err := loadRules(*rulesPath)
 	if err != nil {
 		logger.Error("load rules", "err", err)
@@ -98,6 +108,11 @@ func main() {
 			os.Exit(1)
 		}
 		defer cli.Close()
+		if *rulesFromEtcd {
+			src := etcdrules.New(cli, *etcdRulesPrefix, logger)
+			cfg.ruleSource = src
+			cfg.ruleStatus = func() any { return src.Stats() }
+		}
 		cfg.register = func(listen net.Addr) (registration, error) {
 			return registerEtcd(cli, self, listen, guanlanetcd.WithPrefix(*etcdPrefix),
 				guanlanetcd.WithTTL(*leaseTTL), guanlanetcd.WithLogger(logger))
@@ -195,10 +210,18 @@ func (r *etcdRegistration) Status() worker.RegistrationStatus {
 	return worker.RegistrationStatus{Key: r.reg.Key(), Registered: r.reg.Registered(), SelfCheck: &st}
 }
 
+// defaultInitialRulesWait 是启动时等待规则来源第一次推送的最长时间。
+const defaultInitialRulesWait = 5 * time.Second
+
 type config struct {
-	rules           []registry.Rule
-	sweepInterval   time.Duration // 回收空闲窗口的间隔，0 表示不回收
-	shutdownTimeout time.Duration
+	rules []registry.Rule // 固定的规则，ruleSource 为 nil 时使用
+	// ruleSource 不为 nil 时，规则从这里读取并随它的推送更新；ruleStatus 是它的状态，显示在 /debug/stats 里。
+	ruleSource registry.RuleSource
+	ruleStatus func() any
+	// initialRulesWait 是启动时等待第一次推送的最长时间，超时后先不判热，规则到了再生效；0 表示 defaultInitialRulesWait。
+	initialRulesWait time.Duration
+	sweepInterval    time.Duration // 回收空闲窗口的间隔，0 表示不回收
+	shutdownTimeout  time.Duration
 	// register 在 gRPC 开始服务之后调用，把 Worker 注册到节点发现；listen 是 gRPC 实际监听的地址，自检用。
 	// nil 表示不注册（单机形态）。
 	register func(listen net.Addr) (registration, error)
@@ -210,17 +233,34 @@ type config struct {
 // run 在 lis 上提供 gRPC 服务、在 debugLis 上提供调试接口（为 nil 时不开启），直到 ctx 结束后优雅关闭。
 // 配置了 register 时，开始服务后注册，关闭时先撤销注册、等 deregisterWait，再关闭 gRPC。
 func run(ctx context.Context, logger *slog.Logger, lis, debugLis net.Listener, cfg config) error {
-	ruleSource, err := registry.NewStaticRuleSource(cfg.rules)
-	if err != nil {
-		return err
+	ruleSource := cfg.ruleSource
+	if ruleSource == nil {
+		static, err := registry.NewStaticRuleSource(cfg.rules)
+		if err != nil {
+			return err
+		}
+		ruleSource = static
 	}
 	updates := ruleSource.Watch(ctx)
-	initial := <-updates
-	logRules(logger, initial)
+	wait := cfg.initialRulesWait
+	if wait <= 0 {
+		wait = defaultInitialRulesWait
+	}
+	var initial []registry.Rule
+	select {
+	case rs, ok := <-updates:
+		if !ok {
+			return nil // 还没读到规则就收到了退出信号
+		}
+		initial = rs
+		logRules(logger, initial)
+	case <-time.After(wait):
+		logger.Warn("no rules received yet; starting without rules, they take effect once received", "waited", wait)
+	}
 	detector := worker.NewDetector(initial, logger)
 	go detector.RunSweeper(ctx, cfg.sweepInterval)
 	go func() {
-		for rs := range updates { // 静态规则只推送一次；换成 etcd 后，这里接收规则变更
+		for rs := range updates { // 固定规则只推送一次；规则来自 etcd 时，这里接收每一次改动
 			logRules(logger, rs)
 			detector.SetRules(rs)
 		}
@@ -237,6 +277,7 @@ func run(ctx context.Context, logger *slog.Logger, lis, debugLis net.Listener, c
 
 	var reg registration
 	if cfg.register != nil {
+		var err error
 		if reg, err = cfg.register(lis.Addr()); err != nil {
 			gs.Stop()
 			<-serveErr
@@ -245,7 +286,7 @@ func run(ctx context.Context, logger *slog.Logger, lis, debugLis net.Listener, c
 	}
 
 	if debugLis != nil {
-		opts := worker.DebugOptions{Version: cfg.version}
+		opts := worker.DebugOptions{Version: cfg.version, RuleSource: cfg.ruleStatus}
 		if reg != nil {
 			opts.Registration = reg.Status
 		}
@@ -328,7 +369,7 @@ func loadRules(path string) ([]registry.Rule, error) {
 
 func logRules(logger *slog.Logger, rules []registry.Rule) {
 	if len(rules) == 0 {
-		logger.Warn("no rules loaded: every reported key will be ignored (use -rules)")
+		logger.Warn("no rules loaded: every reported key will be ignored (use -rules or -rules-from-etcd)")
 		return
 	}
 	for _, r := range rules {

@@ -16,6 +16,7 @@ type DebugStats struct {
 	Server       Stats               `json:"server"`
 	Detector     DetectorStats       `json:"detector"`
 	Registration *RegistrationStatus `json:"registration,omitempty"` // 只在注册到 etcd 时出现
+	RuleSource   any                 `json:"rule_source,omitempty"`  // 只在规则来自 etcd 时出现
 	Runtime      RuntimeStats        `json:"runtime"`
 }
 
@@ -30,6 +31,7 @@ type RegistrationStatus struct {
 type DebugOptions struct {
 	Version      string                    // 程序版本，例如 git describe 的结果
 	Registration func() RegistrationStatus // 为 nil 表示没有注册（单机形态）
+	RuleSource   func() any                // 规则来源的状态，为 nil 表示规则是固定的
 }
 
 // RuntimeStats 是 Go 运行时的 CPU、内存与协程数据。
@@ -58,7 +60,7 @@ type DebugHotKeys struct {
 
 // DebugHandler 返回 Worker 的调试接口。它应该挂在单独的端口上，不和 gRPC 端口混用。
 //
-//	GET /debug/stats            版本、连接数、上报量、窗口数、热 key 数、判热与续期次数、注册与自检状态、CPU 时间与内存占用
+//	GET /debug/stats            版本、连接数、上报量、窗口数、热 key 数、判热与续期次数、规则数与规则来源、注册与自检状态、CPU 时间与内存占用
 //	GET /debug/hotkeys          当前未过期的热 key 及判热时刻；?app=demo 只返回一个应用的
 //	    /debug/pprof/...        Go 运行时性能分析（net/http/pprof）
 //
@@ -74,6 +76,9 @@ func DebugHandler(srv *Server, det *Detector, opts DebugOptions) http.Handler {
 			Server:    srv.Stats(),
 			Detector:  det.Stats(),
 			Runtime:   readRuntimeStats(),
+		}
+		if opts.RuleSource != nil {
+			st.RuleSource = opts.RuleSource()
 		}
 		if opts.Registration != nil {
 			reg := opts.Registration()

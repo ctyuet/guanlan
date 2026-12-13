@@ -168,7 +168,7 @@ Worker 增减时（`Discovery` 推送了新的节点列表），SDK 重建哈希
 
 每个 key 的窗口是一个环形数组，例如 10 个桶、每桶 100ms，合计 1 秒。写入时落到当前时间对应的桶里，判定时对所有未过期的桶求和。和固定窗口相比，滑动窗口不会因为流量正好跨在两个窗口的边界上而漏判。
 
-规则按 key 前缀匹配，由 `RuleSource` 提供。单机部署时来自 Worker 的启动参数或配置文件；分布式部署时存放在 etcd 中，Worker 监听变更后实时生效。规则格式如下：
+规则按 key 前缀匹配，由 `RuleSource` 提供。单机部署时来自 Worker 的启动参数或配置文件；分布式部署时存放在 etcd 中，Worker 监听变更后实时生效（见本节末尾）。规则格式如下：
 
 ```json
 { "app": "demo", "prefix": "item:", "window_ms": 1000, "threshold": 500, "hot_ttl_ms": 60000, "value_ttl_ms": 10000 }
@@ -181,6 +181,15 @@ Worker 增减时（`Discovery` 推送了新的节点列表），SDK 重建哈希
 - 没有匹配任何规则的 key 不参与统计，Worker 直接丢弃它的计数，也不为它建窗口。这样既省 Worker 内存，也要求业务明确声明哪些数据需要探测。
 
 一个 Worker 可以同时服务多个应用。SDK 建立连接时在 `Hello` 消息里声明所属应用，Worker 的窗口和规则都按应用隔离，不同应用的同名 key 互不影响，热 key 也只广播给同一应用的实例。
+
+**规则放在 etcd 里时**（Worker 的 `-rules-from-etcd`），每个应用一个 key：`/guanlan/rules/<应用名>`，值是这个应用的规则数组，格式和 `-rules` 文件相同，`app` 字段可以省略。按应用拆成多个 key，是为了改一个应用的规则时整组替换、互不影响。Worker 启动时读取前缀下的全部规则，之后监听变化：
+
+- 新规则在下一批上报时生效。阈值立即按新值判定；窗口长度变了的 key 在下一次上报时换成新长度的窗口，之前的计数清零；已经判热的 key 保持原来的到期时间，续期时才用新的有效期。
+- 值不合法（JSON 写错、字段无效、`app` 和 key 里的应用名不一致）时不采用，这个应用继续用上一份合法的规则，其他应用不受影响；`/debug/stats` 的 `rule_source` 记下被拒的次数和原因。
+- 删除这个 key 就是删除这个应用的全部规则：之后的计数被丢弃，已经判热的 key 到期后自然失效。
+- etcd 不可用时继续用手上最后一份规则；监听中断后重新读取全部规则再接着监听，不会漏掉中断期间的改动。启动时最多等 5 秒，读不到规则就先不判热，读到后再生效。
+
+在测试环境里，Worker 持续收到上报时把阈值从 10 亿改成 10，150 ms 内开始判热（包括 `docker exec` 调用 `etcdctl` 本身的耗时）。
 
 ### 4.4 热 key 的生命周期
 
@@ -529,7 +538,8 @@ Go 生态里的同类项目规模较小，思路也有所不同：
 | 部署：`deploy/worker`（每台机器一个 Worker，docker compose）、`deploy/bench`（开发测试环境：Redis、etcd、每个 Worker 独占一个核） | v0.3 | 已实现 |
 | 压测：Worker 吞吐压测器（`bench/worker`）；端到端压测器通过 etcd 发现 Worker、多个 demo-server 轮流请求（`-etcd`、`-instances`）；故障恢复场景（`-scenario failover`） | v0.3 | 已实现 |
 | 失效广播（单独的 `Invalidate` RPC，归属 Worker 不可用时改发其他 Worker）与禁写窗口（`WithInvalidationHold`）；压测：失效广播延迟（`bench/invalidate`） | v0.4 | 已实现 |
-| etcd 版 `RuleSource`、降级、Worker 不可达时长统计 | v0.4 | 规划 |
+| etcd 版 `RuleSource`（每个应用一个 key，改了立即生效；不合法的值不采用；`-rules-from-etcd`，`/debug/stats` 显示规则来源状态） | v0.4 | 已实现 |
+| 降级、Worker 不可达时长统计 | v0.4 | 规划 |
 | Worker 空闲窗口回收（窗口滑空即删除，分片进行，回收后重建变空的表；`-sweep-interval`，`/debug/stats` 显示回收次数和持锁时间） | v0.4 | 已实现 |
 | 判热防抖动 | v0.4 | 规划 |
 | 性能优化 | v0.5 | 规划 |
