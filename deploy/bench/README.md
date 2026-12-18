@@ -86,6 +86,7 @@ go -C bench run ./invalidate -workers <HOST_IP>:7700,<HOST_IP>:7710
 
 - **吞吐压测器和失效延迟压测器最好在这台主机上运行**，绑在不和 Worker 抢的核上：跨机器（包括宿主机到虚拟机）时，网络往往比单个 Worker 先到上限。交叉编译后拷过去：`GOOS=linux go -C bench build -o ../dist/bench-worker ./worker`，再 `taskset -c 0,1 ./bench-worker -workers 127.0.0.1:7700`。失效延迟压测器同理（`./invalidate`），它测的是亚毫秒级的延迟，Windows 上时钟精度不够。
 - 吞吐压测停下后，Worker 在十几秒内回收留下的窗口；对比不同版本时仍然建议每次用 `docker compose restart` 重启 Worker，从同样的状态开始。
+- 窗口回收：`taskset -c 0,1 ./bench-worker -workers 127.0.0.1:7700 -keys 1000000 -rates 400000 -reclaim 30s`，施压结束后继续观察 30 秒，报告里有停止时和观察结束时的窗口数、GC 之后的堆，以及回收耗时和单个分片的持锁时间。
 - 故障注入要从压测机对这台主机执行 docker 命令，上面的例子用免密 ssh。每次注入前，压测器会等其他 Worker 上的热 key 全部过期（最多一个 hot_ttl），所以每次要多等一会儿。
 
 ## 换版本

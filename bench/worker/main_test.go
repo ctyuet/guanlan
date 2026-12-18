@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,11 +17,17 @@ import (
 
 // startWorker 在进程内起一个真实的 Worker，返回 gRPC 地址和调试接口地址。
 // 阈值设得足够高，不限速时也不会判热：测的是吞吐，机器快的时候 1000 个 key 每个每秒也能超过几千次。
-func startWorker(t *testing.T) (addr, debug string) {
+// sweep 大于 0 时按这个间隔回收空闲窗口。
+func startWorker(t *testing.T, sweep ...time.Duration) (addr, debug string) {
 	t.Helper()
 	det := worker.NewDetector([]registry.Rule{{App: "demo", Prefix: "item:", WindowMs: 1000, Threshold: 1 << 30, HotTTLMs: 60000, ValueTTLMs: 10000}}, nil)
 	srv := worker.NewServer(worker.Config{Handler: det})
 	det.SetBroadcast(srv.Broadcast)
+	if len(sweep) > 0 {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go det.RunSweeper(ctx, sweep[0])
+	}
 	gs := grpc.NewServer(worker.ServerOptions()...)
 	guanlanpb.RegisterGuanlanServer(gs, srv)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -130,5 +137,40 @@ func TestParseFlags(t *testing.T) {
 	}
 	if c.debugAddrs[1] != "127.0.0.1:7711" {
 		t.Fatalf("debug addrs = %v", c.debugAddrs)
+	}
+}
+
+// TestRunReclaim 检查 -reclaim：停止施压后窗口滑空、被回收，报告里有施压前后的窗口数和堆。
+func TestRunReclaim(t *testing.T) {
+	a, da := startWorker(t, 100*time.Millisecond)
+	cfg := testConfig(t, [][2]string{{a, da}},
+		"-keys", "2000", "-sdks", "1", "-interval", "100ms", "-batch", "500",
+		"-rates", "20000", "-warmup", "0s", "-step", "500ms", "-reclaim", "2500ms")
+	report, err := run(context.Background(), cfg, func(string) {})
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, report)
+	}
+	if !strings.Contains(report, "### 停止施压之后") {
+		t.Fatalf("no reclaim section:\n%s", report)
+	}
+	// 施压前 0 个窗口；停止时约 2000 个；窗口长 1 秒，回收间隔 100ms，观察结束时应该清空。
+	row := report[strings.Index(report, "| 1 | 0 / "):]
+	row = row[:strings.Index(row, "\n")]
+	cells := strings.Split(row, "|")
+	if len(cells) < 9 || !strings.HasPrefix(strings.TrimSpace(cells[4]), "0 / ") || strings.Contains(cells[5], "没有") {
+		t.Fatalf("reclaim row = %q, want windows back to 0 within the observation", row)
+	}
+	if n, _ := strconv.Atoi(strings.Fields(cells[3])[0]); n < 1000 {
+		t.Fatalf("windows when stopped = %d, want about 2000: %q", n, row)
+	}
+}
+
+func TestParseHeapAlloc(t *testing.T) {
+	n, err := parseHeapAlloc(strings.NewReader("heap profile: 1: 2 [3: 4] @ heap/1048576\n# runtime.MemStats\n# Alloc = 123\n# HeapAlloc = 4567\n"))
+	if err != nil || n != 4567 {
+		t.Fatalf("parseHeapAlloc = %d, %v", n, err)
+	}
+	if _, err := parseHeapAlloc(strings.NewReader("nothing")); err == nil {
+		t.Fatal("missing HeapAlloc accepted")
 	}
 }

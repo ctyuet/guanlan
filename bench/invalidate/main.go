@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,6 +23,8 @@ import (
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -52,6 +55,8 @@ type config struct {
 	keys      int
 	warmup    time.Duration
 	outDir    string
+	// debugOffset 是调试接口端口相对 gRPC 端口的偏移，用来读 Worker 的版本号写进报告；读不到时写“-”。
+	debugOffset int
 }
 
 func parseFlags(args []string) (config, error) {
@@ -69,6 +74,7 @@ func parseFlags(args []string) (config, error) {
 	fs.IntVar(&c.keys, "keys", 200_000, "后台上报的 key 个数")
 	fs.DurationVar(&c.warmup, "warmup", 2*time.Second, "每一级开始上报之后、开始失效之前的等待")
 	fs.StringVar(&c.outDir, "out", "results", "保存报告的目录")
+	fs.IntVar(&c.debugOffset, "debug-offset", 1, "Worker 调试接口端口 = gRPC 端口 + 这个值，用来读版本号写进报告")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -264,7 +270,7 @@ func run(ctx context.Context, cfg config, progress func(string)) (string, error)
 		return "", runErr
 	}
 	var b strings.Builder
-	writeReport(&b, cfg, levels, cl.overflow.Load())
+	writeReport(&b, cfg, workerVersions(ctx, cfg), levels, cl.overflow.Load())
 	return b.String(), runErr
 }
 
@@ -395,8 +401,9 @@ func percentile(sorted []int64, p float64) int64 {
 
 func ms(ns int64) string { return strconv.FormatFloat(float64(ns)/1e6, 'f', 3, 64) }
 
-func writeReport(b *strings.Builder, cfg config, levels []level, overflow uint64) {
+func writeReport(b *strings.Builder, cfg config, versions []string, levels []level, overflow uint64) {
 	fmt.Fprintf(b, "## 失效广播延迟 %s\n\n", time.Now().Format("2006-01-02"))
+	fmt.Fprintf(b, "- Worker 版本：%s\n", strings.Join(versions, "，"))
 	fmt.Fprintf(b, "- %d 个 Worker；同一进程里 %d 个 SDK 实例，各自连接全部 Worker，上报时刻依次错开 %s\n",
 		len(cfg.workers), cfg.instances, (reportInterval / time.Duration(cfg.instances)).Round(time.Millisecond))
 	fmt.Fprintf(b, "- 压测机：%s/%s，%d 个逻辑 CPU，%s\n", runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.Version())
@@ -421,4 +428,37 @@ func writeReport(b *strings.Builder, cfg config, levels []level, overflow uint64
 	if overflow > 0 {
 		fmt.Fprintf(b, "- 注意：事件通道满，丢掉了 %d 条通知，对应的次数算作丢失\n", overflow)
 	}
+}
+
+// workerVersions 读每个 Worker 调试接口上的版本号，读不到的写“-”，不影响压测本身。
+func workerVersions(ctx context.Context, cfg config) []string {
+	hc := &http.Client{Timeout: 2 * time.Second}
+	out := make([]string, len(cfg.workers))
+	for i, w := range cfg.workers {
+		out[i] = "-"
+		host, port, err := net.SplitHostPort(w)
+		if err != nil {
+			continue
+		}
+		p, err := strconv.Atoi(port)
+		if err != nil {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, strconv.Itoa(p+cfg.debugOffset))+"/debug/stats", nil)
+		if err != nil {
+			continue
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			continue
+		}
+		var st struct {
+			Version string `json:"version"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&st) == nil && st.Version != "" {
+			out[i] = "`" + st.Version + "`"
+		}
+		resp.Body.Close()
+	}
+	return out
 }

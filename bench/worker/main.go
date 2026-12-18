@@ -43,6 +43,7 @@ type config struct {
 	warmup      time.Duration
 	step        time.Duration
 	outDir      string
+	reclaim     time.Duration // 施压结束后观察窗口回收的时长，0 表示不观察
 }
 
 func parseFlags(args []string) (config, error) {
@@ -61,6 +62,7 @@ func parseFlags(args []string) (config, error) {
 	fs.DurationVar(&c.warmup, "warmup", 3*time.Second, "每一级的预热时长")
 	fs.DurationVar(&c.step, "step", 10*time.Second, "每一级的统计时长")
 	fs.StringVar(&c.outDir, "out", "results", "保存报告的目录")
+	fs.DurationVar(&c.reclaim, "reclaim", 0, "施压结束后继续观察多久：窗口数、回收耗时、单个分片持锁和 GC 之后的堆；0 表示不观察")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -79,8 +81,8 @@ func parseFlags(args []string) (config, error) {
 	switch {
 	case len(c.workers) == 0:
 		return config{}, errors.New("-workers is required")
-	case c.keys < len(c.workers) || c.sdks <= 0 || c.batch <= 0 || c.interval <= 0 || c.step <= 0 || c.warmup < 0:
-		return config{}, errors.New("-keys, -sdks, -batch, -interval and -step must be positive, -keys at least the number of workers")
+	case c.keys < len(c.workers) || c.sdks <= 0 || c.batch <= 0 || c.interval <= 0 || c.step <= 0 || c.warmup < 0 || c.reclaim < 0:
+		return config{}, errors.New("-keys, -sdks, -batch, -interval and -step must be positive, -keys at least the number of workers, -warmup and -reclaim not negative")
 	}
 	for _, w := range c.workers {
 		d, err := debugAddr(w, c.debugOffset)
@@ -151,6 +153,12 @@ func run(ctx context.Context, cfg config, progress func(string)) (string, error)
 	if err != nil {
 		return "", err
 	}
+	var memBefore []memPoint
+	if cfg.reclaim > 0 {
+		if memBefore, err = memSnapshot(ctx, hc, cfg); err != nil {
+			return "", err
+		}
+	}
 
 	progress(fmt.Sprintf("connecting %d sdks to %d workers", cfg.sdks, len(nodes)))
 	l, err := newLoad(ctx, cfg)
@@ -177,6 +185,15 @@ func run(ctx context.Context, cfg config, progress func(string)) (string, error)
 
 	var b strings.Builder
 	writeReport(&b, cfg, before, steps)
+	if runErr == nil && cfg.reclaim > 0 {
+		progress(fmt.Sprintf("load stopped, watching reclaim for %s", cfg.reclaim))
+		res, err := observeReclaim(ctx, hc, cfg, memBefore, cfg.reclaim)
+		if err != nil {
+			runErr = fmt.Errorf("reclaim: %w", err)
+		} else {
+			writeReclaim(&b, res, cfg.reclaim)
+		}
+	}
 	if runErr != nil {
 		fmt.Fprintf(&b, "**压测中止：** %v\n", runErr)
 	}
