@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -159,6 +160,21 @@ type sdkStats struct {
 	ConnectedWorkers int    `json:"connected_workers"`
 	LongestDownMs    int64  `json:"longest_down_ms"`
 	DroppedKeys      uint64 `json:"dropped_keys"`
+	WorkerConns      []struct {
+		Addr      string `json:"addr"`
+		Connected bool   `json:"connected"`
+	} `json:"worker_conns"`
+}
+
+// nodes 返回哈希环上的 Worker 地址（排好序），以及是否全部连上。
+func (s *sdkStats) nodes() (addrs []string, connected bool) {
+	connected = true
+	for _, w := range s.WorkerConns {
+		addrs = append(addrs, w.Addr)
+		connected = connected && w.Connected
+	}
+	slices.Sort(addrs)
+	return addrs, connected
 }
 
 // allDemoStats 读取所有 demo-server 的计数并加起来；热 key 数和最长不可达时长取最大值，Worker 数取最小值。

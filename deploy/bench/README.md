@@ -11,6 +11,8 @@
 
 端口：Redis 6379，etcd 2379，Worker 从 7700 开始，每个占两个端口（gRPC 和调试接口，如 7700/7701、7710/7711）。
 
+`docker-compose.yml` 里有 2 个 Worker。多节点验证用 `docker-compose.cluster.yml` 再加 6 个（7720～7770），这 6 个不绑核，每个最多 1 核：`docker compose -f docker-compose.yml -f docker-compose.cluster.yml up -d`。
+
 ## 启动
 
 需要 4 核以上、装好 Docker 和 compose 插件的 Linux 主机。CPU 不够时改各服务的 `cpuset`。
@@ -67,6 +69,12 @@ go -C bench run . -redis <HOST_IP>:6379 -etcd <HOST_IP>:2379 -instances 3 -scena
 # 降级：不间断的流量下依次停 etcd、kill 全部 Worker、冻结一个 Worker，看请求是否受影响
 go -C bench run . -redis <HOST_IP>:6379 -etcd <HOST_IP>:2379 -instances 3 -scenario degrade \
   -workers <HOST_IP>:7700,<HOST_IP>:7710 -fault-cmd "ssh <主机> docker {action} {target}"
+
+# 多节点验证：8 个 Worker（先用 docker-compose.cluster.yml 起齐），从 2 个扩到 8 个、逐个滚动重启、同时 kill 3 个再拉起
+go -C bench run . -redis <HOST_IP>:6379 -etcd <HOST_IP>:2379 -instances 3 -scenario cluster \
+  -workers <HOST_IP>:7700,<HOST_IP>:7710,<HOST_IP>:7720,<HOST_IP>:7730,<HOST_IP>:7740,<HOST_IP>:7750,<HOST_IP>:7760,<HOST_IP>:7770 \
+  -worker-containers guanlan-worker-1,guanlan-worker-2,guanlan-worker-3,guanlan-worker-4,guanlan-worker-5,guanlan-worker-6,guanlan-worker-7,guanlan-worker-8 \
+  -fault-cmd "ssh <主机> docker {action} {target}"
 
 # 失效广播延迟：同一进程里 3 个 SDK 实例轮流 Invalidate，逐级加上后台上报
 go -C bench run ./invalidate -workers <HOST_IP>:7700,<HOST_IP>:7710

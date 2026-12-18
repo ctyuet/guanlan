@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -160,6 +162,105 @@ func TestWriteDegrade(t *testing.T) {
 	for _, want := range []string{
 		"| 全部 Worker 宕机 | 故障中 | 60000 | 0 / 0 | 1.000 | 2.000 | 2.000 | 50.0% | 2000 | 0 / 0 | 5100 | 1234 |  |",
 		"| 全部 Worker 宕机 | 恢复 | 60001 | 1 / 0 | 1.000 | 1.000 | 1.000 | – | 0 | 0 / 0 | 300 | 0 | 1500 |",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("report missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestClusterSteps(t *testing.T) {
+	steps := clusterSteps(8)
+	if len(steps) != 11 {
+		t.Fatalf("%d steps, want scale-up, 8 restarts, kill and restart", len(steps))
+	}
+	if s := steps[0]; s.action != "start" || !slices.Equal(s.targets, []int{2, 3, 4, 5, 6, 7}) || len(s.want) != 8 || !s.shares {
+		t.Fatalf("scale-up step = %+v", s)
+	}
+	if s := steps[4]; s.action != "restart" || !slices.Equal(s.targets, []int{3}) || len(s.want) != 8 || s.shares {
+		t.Fatalf("restart step = %+v", s)
+	}
+	if s := steps[9]; s.action != "kill" || !slices.Equal(s.targets, []int{5, 6, 7}) || !slices.Equal(s.want, []int{0, 1, 2, 3, 4}) {
+		t.Fatalf("kill step = %+v", s)
+	}
+	if s := steps[10]; s.action != "start" || !slices.Equal(s.targets, []int{5, 6, 7}) || len(s.want) != 8 {
+		t.Fatalf("last step = %+v", s)
+	}
+
+	e := &env{cfg: config{workers: []string{"h:7710", "h:7700", "h:7720"}, workerContainers: []string{"w1", "w2", "w3"}}}
+	if got := e.addrs([]int{0, 1}); !slices.Equal(got, []string{"h:7700", "h:7710"}) {
+		t.Fatalf("addrs = %v, want sorted", got)
+	}
+	if got := e.containers([]int{2, 0}); got != "w3 w1" {
+		t.Fatalf("containers = %q", got)
+	}
+}
+
+func TestShareRange(t *testing.T) {
+	lo, hi, err := shareRange([]uint64{100, 200, 300}, []uint64{300, 500, 800})
+	if err != nil || lo != 0.2 || hi != 0.5 {
+		t.Fatalf("shareRange = %v, %v, %v; want 0.2 and 0.5", lo, hi, err)
+	}
+	if _, _, err := shareRange([]uint64{1, 2}, []uint64{1, 2}); err == nil {
+		t.Fatal("shareRange accepted an empty window")
+	}
+}
+
+func TestSDKStatsNodes(t *testing.T) {
+	var s sdkStats
+	if err := json.Unmarshal([]byte(`{"worker_conns":[{"addr":"b:2","connected":true},{"addr":"a:1","connected":false}]}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	nodes, connected := s.nodes()
+	if !slices.Equal(nodes, []string{"a:1", "b:2"}) || connected {
+		t.Fatalf("nodes = %v, connected %v", nodes, connected)
+	}
+}
+
+func TestParseFlagsCluster(t *testing.T) {
+	var workers, containers []string
+	for i := range 8 {
+		workers = append(workers, fmt.Sprintf("10.0.0.5:%d", 7700+10*i))
+		containers = append(containers, fmt.Sprintf("guanlan-worker-%d", i+1))
+	}
+	args := []string{"-scenario", "cluster", "-etcd", "10.0.0.5:2379", "-workers", strings.Join(workers, ","),
+		"-worker-containers", strings.Join(containers, ","), "-fault-cmd", "ssh host docker {action} {target}", "-instances", "3"}
+	c, err := parseFlags(args)
+	if err != nil || !c.includes("cluster") || c.includes("degrade") || c.clusterWindow != 10*time.Second {
+		t.Fatalf("cluster: %+v, %v", c, err)
+	}
+	if c, _ := parseFlags(nil); c.includes("cluster") {
+		t.Fatal("-scenario all should not include cluster")
+	}
+	for _, bad := range [][]string{
+		append(slices.Clone(args), "-workers", "a:1,b:2,c:3,d:4", "-worker-containers", "w1,w2,w3,w4"), // 不到 5 个
+		append(slices.Clone(args), "-worker-containers", "w1,w2"),
+		append(slices.Clone(args), "-fault-cmd", "ssh host docker {action} x"),
+		append(slices.Clone(args), "-cluster-window", "0s"),
+	} {
+		if _, err := parseFlags(bad); err == nil {
+			t.Errorf("parseFlags(%q) accepted invalid flags", bad)
+		}
+	}
+}
+
+func TestWriteCluster(t *testing.T) {
+	cfg := config{workers: make([]string, 8), instances: 3, rate: 3000, clusterWindow: 10 * time.Second}
+	results := []clusterResult{
+		{name: "扩容 2 → 8", nodes: 8, cmdTook: 900 * time.Millisecond, removed: -1, converged: 1500 * time.Millisecond,
+			ok: 40000, lat: []int64{1e6, 2e6}, minShare: 0.11, maxShare: 0.14},
+		{name: "滚动重启 1/8", nodes: 8, cmdTook: 2500 * time.Millisecond, removed: 300 * time.Millisecond, converged: 3200 * time.Millisecond,
+			ok: 12000, failed: 1, lat: []int64{1e6}},
+		{name: "同时 kill 3 个", nodes: 5, cmdTook: 400 * time.Millisecond, removed: 5200 * time.Millisecond, converged: -1, ok: 1},
+	}
+	var b strings.Builder
+	writeCluster(&b, results, cfg)
+	out := b.String()
+	for _, want := range []string{
+		"| 扩容 2 → 8 | 8 | 900 | – | 1500 | 40000 | 0 / 0 | 2.000 | 2.000 | 11.0%～14.0%（理想 12.5%） |",
+		"| 滚动重启 1/8 | 8 | 2500 | 300 | 3200 | 12001 | 1 / 0 | 1.000 | 1.000 | – |",
+		"| 同时 kill 3 个 | 5 | 400 | 5200 | 超时 |",
+		"共 3 步，失败请求 1 个；有的步骤在超时前没有收敛",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report missing %q:\n%s", want, out)

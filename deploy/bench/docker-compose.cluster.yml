@@ -1,0 +1,45 @@
+# 多节点验证用：在 docker-compose.yml 的 2 个 Worker 之外再加 6 个，共 8 个。
+# 这 6 个不绑核，每个最多 1 核：这里只验证扩缩容、滚动重启、多个节点同时宕机时的正确性，不测吞吐。
+#
+#   docker compose -f docker-compose.yml -f docker-compose.cluster.yml up -d
+#
+# 只用 2 个 Worker 的压测不需要这个文件；它们之前要先 docker compose -f ... -f ... stop worker-3 ... worker-8。
+
+x-cluster-worker: &cluster-worker
+  image: alpine:3.20
+  network_mode: host
+  restart: "no"
+  cpus: 1
+  stop_grace_period: 20s
+  volumes:
+    - ./guanlan-worker:/guanlan-worker:ro
+    - ./rules.json:/rules.json:ro
+  depends_on:
+    etcd:
+      condition: service_healthy
+
+services:
+  worker-3:
+    <<: *cluster-worker
+    container_name: guanlan-worker-3
+    command: [/guanlan-worker, -addr=:7720, -debug-addr=:7721, -rules=/rules.json, -etcd=127.0.0.1:2379, "-advertise=${HOST_IP:?在 .env 里设置 HOST_IP，见 .env.example}:7720"]
+  worker-4:
+    <<: *cluster-worker
+    container_name: guanlan-worker-4
+    command: [/guanlan-worker, -addr=:7730, -debug-addr=:7731, -rules=/rules.json, -etcd=127.0.0.1:2379, "-advertise=${HOST_IP:?在 .env 里设置 HOST_IP，见 .env.example}:7730"]
+  worker-5:
+    <<: *cluster-worker
+    container_name: guanlan-worker-5
+    command: [/guanlan-worker, -addr=:7740, -debug-addr=:7741, -rules=/rules.json, -etcd=127.0.0.1:2379, "-advertise=${HOST_IP:?在 .env 里设置 HOST_IP，见 .env.example}:7740"]
+  worker-6:
+    <<: *cluster-worker
+    container_name: guanlan-worker-6
+    command: [/guanlan-worker, -addr=:7750, -debug-addr=:7751, -rules=/rules.json, -etcd=127.0.0.1:2379, "-advertise=${HOST_IP:?在 .env 里设置 HOST_IP，见 .env.example}:7750"]
+  worker-7:
+    <<: *cluster-worker
+    container_name: guanlan-worker-7
+    command: [/guanlan-worker, -addr=:7760, -debug-addr=:7761, -rules=/rules.json, -etcd=127.0.0.1:2379, "-advertise=${HOST_IP:?在 .env 里设置 HOST_IP，见 .env.example}:7760"]
+  worker-8:
+    <<: *cluster-worker
+    container_name: guanlan-worker-8
+    command: [/guanlan-worker, -addr=:7770, -debug-addr=:7771, -rules=/rules.json, -etcd=127.0.0.1:2379, "-advertise=${HOST_IP:?在 .env 里设置 HOST_IP，见 .env.example}:7770"]

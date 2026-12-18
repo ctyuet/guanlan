@@ -150,6 +150,8 @@ sequenceDiagram
 
 Worker 增减时（`Discovery` 推送了新的节点列表），SDK 重建哈希环，只有少部分 key 的归属发生变化。这些 key 在旧节点上的窗口计数会丢失，在新节点上重新累计，代价是最多一个窗口时长的探测延迟。重建期间不同实例的视图可能短暂不一致，同一个 key 的计数会暂时分散到两个节点上，同样只影响探测的及时性，不影响正确性。
 
+在测试环境里用 8 个 Worker、3 个 demo-server、3000 次/秒的流量验证过（只验证正确性，8 个 Worker 共用 6 个核，不测吞吐）：从 2 个扩到 8 个，所有 SDK 1.7 秒后节点列表一致并全部连上；逐个滚动重启 8 个，每次 0.6 秒内被所有 SDK 摘除、1.9 秒内重新加入；同时 kill 3 个，约一个租约 TTL（5.7 秒）后剩下 5 个接管。全过程约 19 万次请求，0 失败。收敛后各 Worker 分到的上报在理想份额上下浮动约 20%（8 个时 10.0%～14.9%，理想 12.5%），这是 300 个虚拟节点的哈希环本身的不均匀，增加虚拟节点放在 v0.5。
+
 **哈希环的成员只由 `Discovery` 决定。** 某个 SDK 与某个 Worker 的连接断开时，SDK 只暂停向这个节点上报（这部分计数直接丢弃），并按指数退避重连，不会自己把它移出哈希环。原因是连接断开可能只发生在部分实例上；如果各实例自行摘除节点，哈希环视图就会长期不一致。代价是节点真正宕机时，要等它在 etcd 中的租约过期才会被摘除，故障发现时间约等于租约 TTL（例如 5 秒）。
 
 **Worker 假死与网络分区。** 以 `Discovery` 为准有一个前提：etcd 认为活着的 Worker，SDK 也能连上。有两种情况会打破这个前提：
@@ -546,6 +548,7 @@ Go 生态里的同类项目规模较小，思路也有所不同：
 | 失效广播（单独的 `Invalidate` RPC，归属 Worker 不可用时改发其他 Worker）与禁写窗口（`WithInvalidationHold`）；压测：失效广播延迟（`bench/invalidate`） | v0.4 | 已实现 |
 | etcd 版 `RuleSource`（每个应用一个 key，改了立即生效；不合法的值不采用；`-rules-from-etcd`，`/debug/stats` 显示规则来源状态） | v0.4 | 已实现 |
 | 降级：etcd 停止、全部 Worker 宕机、Worker 冻结都不影响请求（Worker 改为在长期保持的流上续约；`etcd.DialOptions()` 把连 etcd 的重连等待上限设为 1 秒）；SDK 记录每个 Worker 的不可达时长和因此没有上报的 key 数（`Stats().WorkerConns`、`LongestDownMs`）；压测：降级（`-scenario degrade`） | v0.4 | 已实现 |
+| 多节点验证：8 个 Worker 扩容、滚动重启、同时宕机 3 个（压测 `-scenario cluster`，编排 `deploy/bench/docker-compose.cluster.yml`） | v0.4 | 已实现 |
 | Worker 空闲窗口回收（窗口滑空即删除，分片进行，回收后重建变空的表；`-sweep-interval`，`/debug/stats` 显示回收次数和持锁时间） | v0.4 | 已实现 |
 | 判热防抖动 | v0.4 | 规划 |
 | 性能优化 | v0.5 | 规划 |
