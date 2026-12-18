@@ -18,6 +18,16 @@ type rule struct {
 	Threshold  uint32 `json:"threshold"`
 	HotTTLMs   uint32 `json:"hot_ttl_ms"`
 	ValueTTLMs uint32 `json:"value_ttl_ms"`
+
+	RenewThreshold uint32 `json:"renew_threshold"`
+}
+
+// renewAt 返回生效的续期阈值：没有设置时是判热阈值的一半，向上取整，和 Worker 的算法相同。
+func (r rule) renewAt() uint32 {
+	if r.RenewThreshold > 0 {
+		return r.RenewThreshold
+	}
+	return r.Threshold/2 + r.Threshold%2
 }
 
 // loadRule 读取规则文件里 demo-server 用到的那条规则（app demo，前缀 item:）。

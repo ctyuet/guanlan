@@ -76,6 +76,10 @@ go -C bench run . -redis <HOST_IP>:6379 -etcd <HOST_IP>:2379 -instances 3 -scena
   -worker-containers guanlan-worker-1,guanlan-worker-2,guanlan-worker-3,guanlan-worker-4,guanlan-worker-5,guanlan-worker-6,guanlan-worker-7,guanlan-worker-8 \
   -fault-cmd "ssh <主机> docker {action} {target}"
 
+# 判热防抖动：20 个 key 的访问速率在判热阈值上下交替，对比续期阈值等于判热阈值和默认续期阈值；
+# 用本机的 Worker（不加 -etcd），只用到这里的 Redis，按默认参数约 25 分钟
+go -C bench run . -redis <HOST_IP>:6379 -scenario debounce
+
 # 失效广播延迟：同一进程里 3 个 SDK 实例轮流 Invalidate，逐级加上后台上报
 go -C bench run ./invalidate -workers <HOST_IP>:7700,<HOST_IP>:7710
 ```

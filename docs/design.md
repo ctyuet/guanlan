@@ -178,6 +178,7 @@ Worker 增减时（`Discovery` 推送了新的节点列表），SDK 重建哈希
 
 - `app`：规则所属的应用。规则和窗口都按应用隔离，见本节末尾。单机部署时，Worker 的 `-rules` 参数指向一个由这样的规则组成的 JSON 数组文件（示例见 `examples/rules.json`）。
 - `hot_ttl_ms`：热 key 状态的有效期，Worker 续期时会延长它（4.4 节）。
+- `renew_threshold`：续期阈值，可以省略，省略时取 `threshold` 的一半（向上取整），不能大于 `threshold`。已经判热的 key 窗口内达到它就能续期，见 4.4 节的防抖动。
 - `value_ttl_ms`：本地缓存里那份值的有效期，不随续期延长（4.5 节）。它在 SDK 侧生效，由 Worker 随热 key 推送一起下发。
 - 一个 key 匹配多条规则时，取前缀最长的那条。
 - 没有匹配任何规则的 key 不参与统计，Worker 直接丢弃它的计数，也不为它建窗口。这样既省 Worker 内存，也要求业务明确声明哪些数据需要探测。
@@ -198,7 +199,7 @@ Worker 增减时（`Discovery` 推送了新的节点列表），SDK 重建哈希
 - **判热：** Worker 广播 `HotKey{key, ttl, value_ttl}`，SDK 把 key 记入热 key 集合，并记下到期时间和本地值的有效期。
 - **续期：** key 进入本地缓存之后，SDK 仍然照常上报它的访问（`Report` 发生在查本地缓存之前），所以 Worker 能持续看到真实热度。热度还在，Worker 就在热 key 状态剩余的有效期不到一半时重新推送一次：例如有效期 60 秒，判热 30 秒之后第一次达到阈值的上报会触发续期，SDK 收到后把到期时间往后延。在此之前即使继续达到阈值也不重复推送，否则每个上报周期都会推一次。重新推送同时起到重试的作用，上一次推送如果丢了，这一次会补上。
 - **冷却：** 热度消退后 Worker 不再续期，SDK 侧到期后自动把 key 移出集合，并删除本地值。
-- **防抖动（规划）：** 续期阈值低于判热阈值（例如取一半），避免热度在阈值附近波动的 key 反复进出本地缓存。
+- **防抖动：** 判热要达到 `threshold`，续期只要达到更低的 `renew_threshold`（默认是 `threshold` 的一半）。热度在判热阈值附近波动的 key，判热之后即使暂时掉到阈值以下，只要不低于续期阈值，就会照常续期，不会到期、移出本地缓存、再被判热、重新回源。热 key 状态过期之后，要重新达到 `threshold` 才会再次判热，续期阈值不起作用。代价是热 key 集合会大一些：曾经达到阈值、之后稳定在一半到阈值之间的 key 会一直留在本地缓存里，由本地缓存的容量上限兜底（4.5 节）。热度降到续期阈值以下之后，最迟一个 `hot_ttl` 到期。`renew_threshold` 设成等于 `threshold` 就不防抖动。Worker 的 `/debug/stats` 里，`renewed_below_threshold` 记录有多少次续期是靠续期阈值续上的，即只按判热阈值的话这一次续不上。
 - **新实例加入：** SDK 建立连接时，Worker 把自己当前的热 key 全量下发一次，新实例不需要等到下一轮判热。
 
 ### 4.5 本地缓存
@@ -550,7 +551,7 @@ Go 生态里的同类项目规模较小，思路也有所不同：
 | 降级：etcd 停止、全部 Worker 宕机、Worker 冻结都不影响请求（Worker 改为在长期保持的流上续约；`etcd.DialOptions()` 把连 etcd 的重连等待上限设为 1 秒）；SDK 记录每个 Worker 的不可达时长和因此没有上报的 key 数（`Stats().WorkerConns`、`LongestDownMs`）；压测：降级（`-scenario degrade`） | v0.4 | 已实现 |
 | 多节点验证：8 个 Worker 扩容、滚动重启、同时宕机 3 个（压测 `-scenario cluster`，编排 `deploy/bench/docker-compose.cluster.yml`） | v0.4 | 已实现 |
 | Worker 空闲窗口回收（窗口滑空即删除，分片进行，回收后重建变空的表；`-sweep-interval`，`/debug/stats` 显示回收次数和持锁时间） | v0.4 | 已实现 |
-| 判热防抖动 | v0.4 | 规划 |
+| 判热防抖动（规则的 `renew_threshold`，默认是判热阈值的一半；`/debug/stats` 的 `renewed_below_threshold`）；压测：访问速率在阈值上下交替（`-scenario debounce`） | v0.4 | 已实现 |
 | 性能优化 | v0.5 | 规划 |
 | 指标、监控面板、一键部署 | v1.0 | 规划 |
 

@@ -23,6 +23,9 @@
 //	cluster  多节点验证：不间断的流量下从 2 个 Worker 扩到 -workers 的全部，逐个滚动重启，同时 kill 最后 3 个再拉起，
 //	         测每一步所有 SDK 的节点列表多久收敛一致、请求是否失败、各 Worker 的上报份额；需要的参数同 degrade，
 //	         至少 5 个 Worker，不包含在 all 里
+//	debounce 判热防抖动：-debounce-keys 个 key 的访问速率在判热阈值的 -debounce-high 倍和 -debounce-low 倍之间交替
+//	         （高 -debounce-high-for、低 -debounce-low-for），对比续期阈值等于判热阈值和规则里的续期阈值两种做法，
+//	         统计判热次数、本地缓存承担的读取和 Redis 压力；各 -debounce-runs 组，每组约 1+-debounce-cycles 个周期，不包含在 all 里
 //	all      compare、detect、full 都跑（默认，按默认参数约 20 分钟）
 //
 // 指定 -etcd 时不在本机起 Worker，demo-server 通过 etcd 发现已部署的 Worker（v0.3 的多 Worker 环境），
@@ -101,13 +104,21 @@ type config struct {
 	workerContainers []string // degrade：Worker 的容器名，和 -workers 一一对应
 	degradePhase     time.Duration
 	clusterWindow    time.Duration // cluster：收敛后统计上报份额的时长
+
+	debounceKeys    int
+	debounceHigh    float64 // 高的那段的速率，判热阈值的倍数
+	debounceLow     float64 // 低的那段的速率，判热阈值的倍数
+	debounceHighFor time.Duration
+	debounceLowFor  time.Duration
+	debounceCycles  int
+	debounceRuns    int
 }
 
 func parseFlags(args []string) (config, error) {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	var c config
 	fs.StringVar(&c.redisAddr, "redis", "127.0.0.1:6379", "Redis 地址（不会写进报告）")
-	fs.StringVar(&c.scenario, "scenario", "all", "compare、detect、full、memory 或 all（all 不含 memory）")
+	fs.StringVar(&c.scenario, "scenario", "all", "compare、detect、full、memory、failover、degrade、cluster、debounce 或 all（all 只含前三个）")
 	fs.StringVar(&c.repo, "repo", "..", "仓库根目录，用来编译 Worker 和 demo-server")
 	fs.StringVar(&c.rulesPath, "rules", "rules.json", "Worker 的规则文件")
 	fs.StringVar(&c.outDir, "out", "results", "保存报告和进程日志的目录")
@@ -151,14 +162,21 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&workerContainers, "worker-containers", "guanlan-worker-1,guanlan-worker-2", "degrade：Worker 的容器名，逗号分隔，和 -workers 一一对应")
 	fs.DurationVar(&c.degradePhase, "degrade-phase", 20*time.Second, "degrade：每种故障的故障前、故障中、恢复三段各统计多久")
 	fs.DurationVar(&c.clusterWindow, "cluster-window", 10*time.Second, "cluster：节点列表收敛后统计各 Worker 上报份额的时长")
+	fs.IntVar(&c.debounceKeys, "debounce-keys", 20, "debounce：波动的 key 数")
+	fs.Float64Var(&c.debounceHigh, "debounce-high", 1.2, "debounce：高的那段的访问速率，判热阈值的倍数")
+	fs.Float64Var(&c.debounceLow, "debounce-low", 0.7, "debounce：低的那段的访问速率，判热阈值的倍数，要低于 1、高于续期阈值")
+	fs.DurationVar(&c.debounceHighFor, "debounce-high-for", 20*time.Second, "debounce：高的那段持续多久")
+	fs.DurationVar(&c.debounceLowFor, "debounce-low-for", 70*time.Second, "debounce：低的那段持续多久，要不短于 hot_ttl，不防抖动时热 key 才会到期")
+	fs.IntVar(&c.debounceCycles, "debounce-cycles", 3, "debounce：每组统计几个周期（预热另加一个周期）")
+	fs.IntVar(&c.debounceRuns, "debounce-runs", 2, "debounce：每种做法几组")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
 	c.workers = splitList(workers)
 	c.workerContainers = splitList(workerContainers)
 	switch {
-	case !slices.Contains([]string{"all", "compare", "detect", "full", "memory", "failover", "degrade", "cluster"}, c.scenario):
-		return config{}, fmt.Errorf("-scenario must be all, compare, detect, full, memory, failover, degrade or cluster, got %q", c.scenario)
+	case !slices.Contains([]string{"all", "compare", "detect", "full", "memory", "failover", "degrade", "cluster", "debounce"}, c.scenario):
+		return config{}, fmt.Errorf("-scenario must be all, compare, detect, full, memory, failover, degrade, cluster or debounce, got %q", c.scenario)
 	case c.zipfS <= 1:
 		return config{}, errors.New("-zipf-s must be greater than 1")
 	case c.rate <= 0 || c.ids <= 1 || c.runs <= 0 || c.conc <= 0 || c.detectRuns <= 0 || c.burstRate <= 0:
@@ -175,6 +193,12 @@ func parseFlags(args []string) (config, error) {
 		return config{}, errors.New("-mem-duration, -mem-rotate, -mem-sample, -mem-batch, -mem-capacity and -mem-key-rate must be positive")
 	case memBase+(int(c.memDuration/c.memRotate)+2)*c.memBatch > c.ids*9/10:
 		return config{}, errors.New("-mem-duration / -mem-rotate * -mem-batch is too large for -ids: hot keys would run into the cold ids")
+	case c.debounceKeys <= 0 || c.debounceHighFor <= 0 || c.debounceLowFor <= 0 || c.debounceCycles <= 0 || c.debounceRuns <= 0:
+		return config{}, errors.New("-debounce-keys, -debounce-high-for, -debounce-low-for, -debounce-cycles and -debounce-runs must be positive")
+	case c.debounceHigh < 1.1 || c.debounceLow <= 0 || c.debounceLow >= 1:
+		return config{}, errors.New("-debounce-high must be at least 1.1 and -debounce-low between 0 and 1 (exclusive)")
+	case debounceBase+c.debounceKeys > c.ids*9/10:
+		return config{}, errors.New("-debounce-keys is too large for -ids")
 	case c.instances < 1:
 		return config{}, errors.New("-instances must be positive")
 	case c.instances > 1 && !slices.Contains([]string{"compare", "failover", "degrade", "cluster"}, c.scenario):
@@ -193,8 +217,8 @@ func parseFlags(args []string) (config, error) {
 	case c.scenario == "cluster" && (!strings.Contains(c.faultCmd, "{action}") || !strings.Contains(c.faultCmd, "{target}") ||
 		c.faultTimeout <= 0 || c.clusterWindow <= 0):
 		return config{}, errors.New("-scenario cluster needs -fault-cmd containing {action} and {target}, and positive -fault-timeout and -cluster-window")
-	case c.etcd != "" && (c.scenario == "full" || c.scenario == "memory"):
-		// 这两个场景要求 Worker 从空白状态开始（full），或者要读本机 Worker 的调试接口（memory）。
+	case c.etcd != "" && (c.scenario == "full" || c.scenario == "memory" || c.scenario == "debounce"):
+		// 这几个场景要求 Worker 从空白状态开始（full），要读本机 Worker 的调试接口（memory），或者要换 Worker 的规则（debounce）。
 		return config{}, fmt.Errorf("-scenario %s needs the local worker, drop -etcd", c.scenario)
 	}
 	for _, w := range c.workers {
@@ -245,6 +269,11 @@ func run(ctx context.Context, cfg config) error {
 	if cfg.includes("full") && cfg.fullFillerRate*float64(r.WindowMs)/1000 < float64(r.Threshold)*1.2 {
 		return fmt.Errorf("-full-filler-rate %.0f/s is too close to the threshold (%d per %d ms): fillers may not stay hot",
 			cfg.fullFillerRate, r.Threshold, r.WindowMs)
+	}
+	if cfg.includes("debounce") {
+		if err := checkDebounce(cfg, r); err != nil {
+			return err
+		}
 	}
 	stamp := time.Now().Format("20060102-150405")
 	git := readGit(cfg.repo)
@@ -306,6 +335,13 @@ func run(ctx context.Context, cfg config) error {
 		}
 		runErr = err
 	}
+	if runErr == nil && cfg.includes("debounce") {
+		results, err := e.runDebounce(ctx, progress)
+		if len(results) > 0 {
+			writeDebounce(&b, results, cfg, r)
+		}
+		runErr = err
+	}
 	if runErr == nil && cfg.includes("failover") {
 		results, overhead, err := e.runFailover(ctx, progress)
 		if len(results) > 0 {
@@ -341,13 +377,13 @@ func run(ctx context.Context, cfg config) error {
 	return runErr
 }
 
-// includes 报告这次是否要跑 scenario 这个场景。memory 要跑半小时，failover 要准备故障命令，all 都不包含；
+// includes 报告这次是否要跑 scenario 这个场景。memory、debounce 要跑很久，failover 等要准备故障命令，all 都不包含；
 // 指定 -etcd 时 all 也不包含 full。
 func (c config) includes(scenario string) bool {
 	if c.scenario == scenario {
 		return true
 	}
-	return c.scenario == "all" && scenario != "memory" && scenario != "failover" && scenario != "degrade" && scenario != "cluster" && (c.etcd == "" || scenario != "full")
+	return c.scenario == "all" && !slices.Contains([]string{"memory", "failover", "degrade", "cluster", "debounce"}, scenario) && (c.etcd == "" || scenario != "full")
 }
 
 // writeHeader 输出报告开头：版本与环境、规则，以及对照实验的参数（只在跑了对照实验时）。
