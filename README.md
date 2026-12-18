@@ -18,8 +18,13 @@ Redis 集群按 key 分片，同一个 key 的请求总是落在同一个节点�
 | 多 Worker、多实例（v0.3）：2 个 Worker 由 etcd 发现，3 个演示服务轮流接收请求，其余同第一行 | Redis 请求量**下降 47.6%**，和单 Worker、单实例一致 |
 | Worker 故障（v0.3）：压测中途对其中一个 Worker 执行 `docker stop` / `docker kill`，各 5 次 | **0 个请求失败**；优雅下线 0.58 s 被所有实例摘除，意外宕机 4.7 s（等租约过期），都含约 0.5 s 的命令开销；拉起后 1 s 内重新加入 |
 | Worker 吞吐（v0.3）：模拟 SDK 直接上报，每个 Worker 限 1 个核 | 单个 Worker 每秒处理约 190 万条上报；2 个是 1 个的 1.76 倍，没到 2 倍是因为宿主机忙的核越多单核越慢，对照实验见 benchmark.md |
+| 失效广播（v0.4）：2 个 Worker、3 个实例，一个实例更新数据后调用 `Invalidate` | 其他实例 P50 0.78 ms、P99 1.4 ms 删除本地副本；每个实例每秒上报 40 万次时 P99 约 40 ms；3 遍都没有丢失通知 |
+| 降级（v0.4）：压测中依次停 etcd、kill 全部 Worker、冻结一个 Worker，各 20 s，3 遍 | **0 个请求失败**，延迟不变；etcd 停止时节点列表不变；恢复后 0.6～2.0 s 全部重新连上（含约 0.5 s 的命令开销） |
+| 多节点（v0.4）：8 个 Worker，扩容、逐个滚动重启、同时 kill 3 个再拉起 | 11 步全部收敛，约 18.5 万个请求 **0 失败**；滚动重启时 0.6～0.7 s 被所有实例摘除 |
+| 判热防抖动（v0.4）：20 个 key 的访问速率在阈值的 120% 和 70% 之间交替 | 本地承担的读取从 70.4% 升到 **99.6%**，Redis 命令/秒从 144 降到 2；不防抖动时每个 key 每个周期都要到期、重新判热一次 |
+| Worker 内存（v0.4）：100 万个 key 上报后停止 | 窗口全部回收，Worker 的堆（GC 之后）从约 325 MB 回到 1.4～3.0 MB |
 
-所有数字都在一台开发机上测得。v0.2：Worker、演示服务和压测器跑在开发机上，Redis 跑在本机的虚拟机里（2 个 vCPU）；v0.3：Redis、etcd 和 Worker 用 docker compose 跑在虚拟机里（6 个 vCPU，每个 Worker 独占 1 个），演示服务和压测器在开发机上。比例比绝对值更有意义；延迟受环境影响较大，P50 的降幅比热 key 的流量占比大，推测有一部分来自 Redis 压力减轻后自己变快。测法、原始报告和逐条解读见 [docs/benchmark.md](docs/benchmark.md)。
+所有数字都在一台开发机上测得。v0.2：Worker、演示服务和压测器跑在开发机上，Redis 跑在本机的虚拟机里（2 个 vCPU）；v0.3、v0.4：Redis、etcd 和 Worker 用 docker compose 跑在虚拟机里（6 个 vCPU，每个 Worker 独占 1 个；多节点验证时另外 6 个 Worker 不绑核），演示服务和端到端压测器在开发机上，Worker 吞吐和失效广播压测器在虚拟机里。比例比绝对值更有意义；延迟受环境影响较大，P50 的降幅比热 key 的流量占比大，推测有一部分来自 Redis 压力减轻后自己变快。测法、原始报告和逐条解读见 [docs/benchmark.md](docs/benchmark.md)。
 
 ## 工作原理
 
@@ -37,7 +42,7 @@ flowchart LR
 
 1. 业务通过 `GetOrLoad` 读取数据。SDK 先在内存里给这个 key 计数，不访问网络，开销几十纳秒。
 2. 后台协程每 500 ms 把计数批量上报给 Worker；key 按一致性哈希分配到 Worker，所有实例对同一个 key 选中同一个节点。
-3. Worker 用滑动窗口汇总所有实例的计数，达到规则阈值就判热，推送给同一应用的所有实例。热度还在时续期，热度消退后到期移除。
+3. Worker 用滑动窗口汇总所有实例的计数，达到规则阈值就判热，推送给同一应用的所有实例。之后热度只要不低于续期阈值（默认是判热阈值的一半）就续期，热度在阈值附近起伏的 key 不会反复进出；热度消退后到期移除。
 4. 热 key 由本地缓存返回。本地值有独立的有效期（`value_ttl`），到期后经 singleflight 回源一次，同一时刻同一个 key 只有一个请求回源。非热 key 直接回源，不占本地内存。
 5. 本地缓存有容量上限。满了以后按热度采样淘汰：新 key 的热度至少是被淘汰者的两倍才替换，突然暴涨的 key 几毫秒内就能进来。
 
@@ -57,7 +62,7 @@ docker run -d --name guanlan-redis -p 6379:6379 redis:7-alpine
 go run ./cmd/worker -rules examples/rules.json
 ```
 
-[examples/rules.json](examples/rules.json) 里只有一条规则：应用 `demo` 下前缀为 `item:` 的 key，1 秒内被访问 500 次就判热，热 key 状态有效 60 秒，本地值有效 10 秒。没有匹配任何规则的 key 不参与统计。
+[examples/rules.json](examples/rules.json) 里只有一条规则：应用 `demo` 下前缀为 `item:` 的 key，1 秒内被访问 500 次就判热，热 key 状态有效 60 秒，本地值有效 10 秒；判热之后，1 秒内还有 250 次就续期（`renew_threshold`，省略时取判热阈值的一半）。没有匹配任何规则的 key 不参与统计。
 
 ### 2. 在代码里使用
 
@@ -117,11 +122,11 @@ go -C bench run . -redis 127.0.0.1:6379 -scenario compare -runs 1 -warmup 10s -d
 
 ## 当前状态
 
-v0.3，Worker 集群：多个 Worker 通过 etcd 注册和发现，下线、宕机时自动切换。部署说明见 [deploy/worker](deploy/worker/README.md)。
+v0.4，一致性、集中配置与降级：数据更新后经 Worker 广播失效通知，判热规则放在 etcd 里集中管理，etcd 或 Worker 出故障时不影响业务读取。部署说明见 [deploy/worker](deploy/worker/README.md)。
 
-- **已实现：** 访问计数聚合与批量上报、一致性哈希路由、滑动窗口判热、推送与续期、新连接全量下发、断线重连；本地缓存（容量上限、值的独立有效期、按热度采样淘汰、过期清理）、`GetOrLoad` 与 singleflight；`Stats()`、事件钩子、Worker 调试接口；etcd 服务发现（`WithDiscovery` 加 `etcd` 子包）、Worker 注册与续约前自检、优雅下线；演示服务、端到端压测器和 Worker 吞吐压测器。
-- **还没做：** 性能优化（v0.5）；Prometheus 指标（v1.0）。完整列表见 [design.md 第 8 节](docs/design.md#8-实现状态)。
-- **适用范围：** 能容忍秒级不一致的读多写少数据，例如商品详情、文章内容、配置。库存、余额这类必须强一致的数据不要放进本地缓存。
+- **已实现：** 访问计数聚合与批量上报、一致性哈希路由、滑动窗口判热、推送与续期、判热防抖动、新连接全量下发、断线重连；本地缓存（容量上限、值的独立有效期、按热度采样淘汰、过期清理）、`GetOrLoad` 与 singleflight；失效广播与禁写窗口；etcd 服务发现（`WithDiscovery` 加 `etcd` 子包）、Worker 注册与续约前自检、优雅下线；etcd 里的判热规则；etcd、Worker 故障时的降级，以及 Worker 不可达的统计；Worker 回收空闲窗口；`Stats()`、事件钩子、Worker 调试接口；演示服务、端到端压测器、Worker 吞吐压测器和失效广播压测器。
+- **还没做：** 性能优化（v0.5）；判热召回率与误判率的测量；按字节限制本地缓存容量；Prometheus 指标（v1.0）。完整列表见 [design.md 第 8 节](docs/design.md#8-实现状态)。
+- **适用范围：** 能容忍秒级不一致的读多写少数据，例如商品详情、文章内容、配置。`Invalidate` 能把不一致缩短到毫秒级，但它是尽力而为的，丢了就要等本地值到期（`value_ttl`）。库存、余额这类必须强一致的数据不要放进本地缓存。
 
 ## 开发
 
