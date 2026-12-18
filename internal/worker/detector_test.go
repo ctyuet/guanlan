@@ -177,6 +177,87 @@ func TestDetectorRenewsInSecondHalfOfTTL(t *testing.T) {
 	}
 }
 
+// TestDetectorRenewsAtRenewThreshold 检查防抖动：判热之后，窗口内的次数降到判热阈值以下、
+// 但不低于续期阈值（默认是判热阈值的一半，250）时照样续期。
+func TestDetectorRenewsAtRenewThreshold(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 600))
+	td.takeSent()
+
+	// 剩余有效期不到一半，次数 300：低于判热阈值 500，但达到续期阈值 250。
+	td.advance(31 * time.Second)
+	td.OnReport(report("demo", "item:1", 300))
+	if s := td.takeSent(); len(s) != 1 || s[0].keys[0].GetTtlMs() != 60_000 {
+		t.Fatalf("sent = %v, want a renewal push with the full TTL", s)
+	}
+	if st := td.Stats(); st.Detected != 1 || st.Renewed != 1 || st.RenewedBelowThreshold != 1 {
+		t.Fatalf("Stats = %+v, want 1 detected, 1 renewed, 1 renewed below the threshold", st)
+	}
+
+	// 续期后到期时间顺延，原来的到期时刻（判热后 60 秒）过后仍然是热 key。
+	td.advance(30 * time.Second)
+	if keys := td.HotKeys("demo"); len(keys) != 1 {
+		t.Fatalf("HotKeys = %v, want item:1 still hot after the renewal", keys)
+	}
+	if list := td.HotKeyList("demo"); len(list) != 1 || !list[0].DetectedAt.Equal(time.Unix(1_700_000_000, 0)) {
+		t.Fatalf("HotKeyList = %v, want detected_at unchanged by the renewal", list)
+	}
+}
+
+// TestDetectorBelowRenewThreshold 检查续期阈值的边界和过期之后的规则：差 1 次不续期；
+// 过期之后要重新达到判热阈值，续期阈值不起作用。
+func TestDetectorBelowRenewThreshold(t *testing.T) {
+	td := newTestDetector()
+	td.OnReport(report("demo", "item:1", 600))
+	td.takeSent()
+
+	td.advance(31 * time.Second)
+	td.OnReport(report("demo", "item:1", 249))
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("renewed at 249 with a renew threshold of 250: %v", s)
+	}
+	td.OnReport(report("demo", "item:1", 1))
+	if s := td.takeSent(); len(s) != 1 {
+		t.Fatalf("sent = %v, want a renewal at exactly the renew threshold", s)
+	}
+
+	td.advance(61 * time.Second) // 期间没有上报，热 key 状态过期
+	td.OnReport(report("demo", "item:1", 400))
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("pushed %v after expiry below the detection threshold", s)
+	}
+	td.OnReport(report("demo", "item:1", 100))
+	if s := td.takeSent(); len(s) != 1 {
+		t.Fatalf("sent = %v, want a new detection at the threshold", s)
+	}
+	if st := td.Stats(); st.Detected != 2 || st.Renewed != 1 {
+		t.Fatalf("Stats = %+v, want 2 detected and 1 renewed", st)
+	}
+}
+
+// TestDetectorRenewThresholdEqualToThreshold 检查续期阈值等于判热阈值时不防抖动，和以前的行为一致。
+func TestDetectorRenewThresholdEqualToThreshold(t *testing.T) {
+	td := newTestDetector()
+	r := testRules[0]
+	r.RenewThreshold = r.Threshold
+	td.SetRules([]registry.Rule{r})
+	td.OnReport(report("demo", "item:1", 600))
+	td.takeSent()
+
+	td.advance(31 * time.Second)
+	td.OnReport(report("demo", "item:1", 499))
+	if s := td.takeSent(); len(s) != 0 {
+		t.Fatalf("renewed below the threshold with renew_threshold = threshold: %v", s)
+	}
+	td.OnReport(report("demo", "item:1", 1))
+	if s := td.takeSent(); len(s) != 1 {
+		t.Fatalf("sent = %v, want a renewal at the threshold", s)
+	}
+	if st := td.Stats(); st.RenewedBelowThreshold != 0 {
+		t.Fatalf("RenewedBelowThreshold = %d, want 0", st.RenewedBelowThreshold)
+	}
+}
+
 func TestDetectorCoolsDownAndRedetects(t *testing.T) {
 	td := newTestDetector()
 	td.OnReport(report("demo", "item:1", 600))

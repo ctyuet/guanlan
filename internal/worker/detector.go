@@ -58,10 +58,11 @@ type Detector struct {
 	seed   maphash.Seed
 	shards [numDetectorShards]detectorShard
 
-	detected atomic.Uint64 // 新判热的次数
-	renewed  atomic.Uint64 // 续期推送的次数
-	counted  atomic.Uint64 // 匹配规则、计入窗口的 key 条数
-	ignored  atomic.Uint64 // 没有匹配规则、直接丢弃的 key 条数
+	detected     atomic.Uint64 // 新判热的次数
+	renewed      atomic.Uint64 // 续期推送的次数
+	renewedBelow atomic.Uint64 // 续期时窗口内的次数低于判热阈值的次数，即靠续期阈值续上的次数
+	counted      atomic.Uint64 // 匹配规则、计入窗口的 key 条数
+	ignored      atomic.Uint64 // 没有匹配规则、直接丢弃的 key 条数
 
 	ruleUpdates atomic.Uint64 // 规则被替换的次数，包括创建时的第一次
 	ruleCount   atomic.Int64  // 当前的规则条数
@@ -130,17 +131,21 @@ func (d *Detector) OnReport(app string, counts []*guanlanpb.KeyCount) {
 		}
 		sum := w.Add(now, uint64(kc.GetCount()))
 		var detected, renewed bool
-		if sum >= uint64(rule.Threshold) {
+		// 续期阈值不高于判热阈值，没达到它的 key 既不会判热也不会续期，不必查热 key 状态。
+		if sum >= uint64(rule.RenewAt()) {
 			st, wasHot := s.hot[k]
-			// 新判热、已经过期，或者剩余有效期不到一半：推送并重置到期时间。
-			if !wasHot || st.expiresAt.Sub(now) <= rule.HotTTL()/2 {
-				detected = !wasHot || now.After(st.expiresAt)
-				renewed = !detected
-				detectedAt := st.detectedAt
-				if detected {
-					detectedAt = now
-				}
-				s.hot[k] = hotState{detectedAt: detectedAt, expiresAt: now.Add(rule.HotTTL()), ttlMs: rule.HotTTLMs, valueTTLMs: rule.ValueTTLMs}
+			live := wasHot && now.Before(st.expiresAt)
+			switch {
+			case !live:
+				// 没有判热或者已经过期：要达到判热阈值才重新判热。
+				detected = sum >= uint64(rule.Threshold)
+				st.detectedAt = now
+			case st.expiresAt.Sub(now) <= rule.HotTTL()/2:
+				// 仍然是热 key：剩余有效期不到一半时，达到续期阈值就续期。
+				renewed = true
+			}
+			if detected || renewed {
+				s.hot[k] = hotState{detectedAt: st.detectedAt, expiresAt: now.Add(rule.HotTTL()), ttlMs: rule.HotTTLMs, valueTTLMs: rule.ValueTTLMs}
 			}
 		}
 		s.mu.Unlock()
@@ -151,6 +156,9 @@ func (d *Detector) OnReport(app string, counts []*guanlanpb.KeyCount) {
 			d.logger.Info("hot key detected", "app", app, "key", key, "window_sum", sum, "threshold", rule.Threshold)
 		case renewed:
 			d.renewed.Add(1)
+			if sum < uint64(rule.Threshold) {
+				d.renewedBelow.Add(1)
+			}
 		default:
 			continue
 		}
@@ -277,14 +285,15 @@ func (d *Detector) HotKeyList(app string) []HotKeyInfo {
 
 // DetectorStats 是 Detector 的计数器快照。
 type DetectorStats struct {
-	Windows     int    `json:"windows"`      // 当前的窗口数
-	HotKeys     int    `json:"hot_keys"`     // 当前的热 key 状态数（可能包含已过期、尚未清理的）
-	Detected    uint64 `json:"detected"`     // 新判热的次数
-	Renewed     uint64 `json:"renewed"`      // 续期推送的次数
-	CountedKeys uint64 `json:"counted_keys"` // 匹配规则、计入窗口的 key 条数
-	IgnoredKeys uint64 `json:"ignored_keys"` // 没有匹配规则、直接丢弃的 key 条数
-	Rules       int    `json:"rules"`        // 当前的规则条数
-	RuleUpdates uint64 `json:"rule_updates"` // 规则被替换的次数，包括启动时的第一次
+	Windows               int    `json:"windows"`                 // 当前的窗口数
+	HotKeys               int    `json:"hot_keys"`                // 当前的热 key 状态数（可能包含已过期、尚未清理的）
+	Detected              uint64 `json:"detected"`                // 新判热的次数
+	Renewed               uint64 `json:"renewed"`                 // 续期推送的次数
+	RenewedBelowThreshold uint64 `json:"renewed_below_threshold"` // 续期时窗口内的次数低于判热阈值的次数：只按判热阈值的话这次续不上
+	CountedKeys           uint64 `json:"counted_keys"`            // 匹配规则、计入窗口的 key 条数
+	IgnoredKeys           uint64 `json:"ignored_keys"`            // 没有匹配规则、直接丢弃的 key 条数
+	Rules                 int    `json:"rules"`                   // 当前的规则条数
+	RuleUpdates           uint64 `json:"rule_updates"`            // 规则被替换的次数，包括启动时的第一次
 
 	Sweeps           uint64  `json:"sweeps"`             // 回收的次数
 	ReclaimedWindows uint64  `json:"reclaimed_windows"`  // 回收的窗口数（窗口内已经没有计数）
@@ -296,12 +305,13 @@ type DetectorStats struct {
 // Stats 返回计数器快照。
 func (d *Detector) Stats() DetectorStats {
 	st := DetectorStats{
-		Detected:    d.detected.Load(),
-		Renewed:     d.renewed.Load(),
-		CountedKeys: d.counted.Load(),
-		IgnoredKeys: d.ignored.Load(),
-		Rules:       int(d.ruleCount.Load()),
-		RuleUpdates: d.ruleUpdates.Load(),
+		Detected:              d.detected.Load(),
+		Renewed:               d.renewed.Load(),
+		RenewedBelowThreshold: d.renewedBelow.Load(),
+		CountedKeys:           d.counted.Load(),
+		IgnoredKeys:           d.ignored.Load(),
+		Rules:                 int(d.ruleCount.Load()),
+		RuleUpdates:           d.ruleUpdates.Load(),
 
 		Sweeps:           d.sweeps.Load(),
 		ReclaimedWindows: d.reclaimed.Load(),

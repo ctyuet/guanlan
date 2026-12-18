@@ -20,6 +20,18 @@ type Rule struct {
 	Threshold  uint32 `json:"threshold"`    // 窗口内访问次数达到该值即判热
 	HotTTLMs   uint32 `json:"hot_ttl_ms"`   // 热 key 状态的有效期，续期时刷新
 	ValueTTLMs uint32 `json:"value_ttl_ms"` // 本地值的有效期，不随续期延长
+	// RenewThreshold 是续期阈值：已经判热的 key，窗口内访问次数达到该值就续期。
+	// 它低于判热阈值，热度在判热阈值附近波动的 key 就不会反复判热、到期。
+	// 0 表示取判热阈值的一半（向上取整）；等于判热阈值时不防抖动。
+	RenewThreshold uint32 `json:"renew_threshold,omitempty"`
+}
+
+// RenewAt 返回生效的续期阈值，见 RenewThreshold。
+func (r Rule) RenewAt() uint32 {
+	if r.RenewThreshold > 0 {
+		return r.RenewThreshold
+	}
+	return r.Threshold/2 + r.Threshold%2
 }
 
 // Window 返回滑动窗口长度。
@@ -45,6 +57,9 @@ func (r Rule) Validate() error {
 	}
 	if r.Threshold == 0 {
 		errs = append(errs, errors.New("threshold must be > 0"))
+	}
+	if r.RenewThreshold > r.Threshold {
+		errs = append(errs, errors.New("renew_threshold must be <= threshold"))
 	}
 	if r.HotTTLMs == 0 {
 		errs = append(errs, errors.New("hot_ttl_ms must be > 0"))

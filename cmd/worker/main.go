@@ -375,6 +375,6 @@ func logRules(logger *slog.Logger, rules []registry.Rule) {
 	}
 	for _, r := range rules {
 		logger.Info("rule loaded", "app", r.App, "prefix", r.Prefix, "window", r.Window(),
-			"threshold", r.Threshold, "hot_ttl", r.HotTTL(), "value_ttl", r.ValueTTL())
+			"threshold", r.Threshold, "renew_threshold", r.RenewAt(), "hot_ttl", r.HotTTL(), "value_ttl", r.ValueTTL())
 	}
 }

@@ -64,6 +64,7 @@ func TestParseRulesErrors(t *testing.T) {
 			{"app":"a","prefix":"p","window_ms":1,"threshold":1,"hot_ttl_ms":1,"value_ttl_ms":1},
 			{"app":"a","prefix":"p","window_ms":2,"threshold":2,"hot_ttl_ms":2,"value_ttl_ms":2}]`, "duplicate prefix"},
 		{"not an array", `{"app":"a"}`, "parse rules"},
+		{"renew above threshold", `[{"app":"a","prefix":"p","window_ms":1,"threshold":5,"renew_threshold":6,"hot_ttl_ms":1,"value_ttl_ms":1}]`, "renew_threshold must be <= threshold"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -72,6 +73,28 @@ func TestParseRulesErrors(t *testing.T) {
 				t.Fatalf("err = %v, want containing %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// TestRuleRenewAt 检查续期阈值：没有设置时取判热阈值的一半，向上取整；设置了就用设置的值。
+func TestRuleRenewAt(t *testing.T) {
+	tests := []struct{ threshold, renew, want uint32 }{
+		{500, 0, 250},
+		{5, 0, 3},
+		{1, 0, 1},
+		{500, 400, 400},
+		{500, 500, 500},
+	}
+	for _, tt := range tests {
+		r := Rule{Threshold: tt.threshold, RenewThreshold: tt.renew}
+		if got := r.RenewAt(); got != tt.want {
+			t.Errorf("Rule{Threshold: %d, RenewThreshold: %d}.RenewAt() = %d, want %d", tt.threshold, tt.renew, got, tt.want)
+		}
+	}
+
+	rules, err := ParseRules([]byte(`[{"app":"a","prefix":"p","window_ms":1,"threshold":5,"renew_threshold":2,"hot_ttl_ms":1,"value_ttl_ms":1}]`))
+	if err != nil || rules[0].RenewThreshold != 2 {
+		t.Fatalf("ParseRules with renew_threshold = %+v, %v", rules, err)
 	}
 }
 
